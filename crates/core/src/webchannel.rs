@@ -60,9 +60,10 @@ impl Reader {
                 self.broken = true;
                 break;
             };
-            let Some(chunk) = self.waiting.get(line + 1..line + 1 + length) else {
+            let Some(length) = in_bytes(&self.waiting[line + 1..], length) else {
                 break;
             };
+            let chunk = &self.waiting[line + 1..line + 1 + length];
             let arrays = serde_json::from_slice::<Vec<(u64, Value)>>(chunk).unwrap_or_default();
             for (_, payload) in &arrays {
                 found.extend(match payload.get(0) {
@@ -78,6 +79,26 @@ impl Reader {
         }
         found
     }
+}
+
+/// Lengths count what JavaScript calls characters: UTF-16 units. `None` if
+/// there are fewer yet.
+fn in_bytes(text: &[u8], mut units: usize) -> Option<usize> {
+    if text.len() < units {
+        return None;
+    }
+    let mut at = 0;
+    while units > 0 {
+        let (bytes, counts) = match text.get(at)? {
+            0..0x80 => (1, 1),
+            0x80..0xe0 => (2, 1),
+            0xe0..0xf0 => (3, 1),
+            0xf0.. => (4, 2),
+        };
+        at += bytes;
+        units = units.saturating_sub(counts);
+    }
+    (at <= text.len()).then_some(at)
 }
 
 /// The named fields of one message, or `None` if it has none of them.
@@ -222,17 +243,27 @@ mod tests {
         let settings = form(json!({"sessionRequest": {"initialRequest": {}}}));
         assert!(sent(settings.as_bytes(), &spec.sent).is_empty());
 
-        let said = json!({"modelResponses": [{"textResponse": {"text": "The Glomma."}}]});
-        let turn =
-            json!({"phase": "COMPLETED", "conversationId": "c_1", "turn": {"response": said}});
-        let event = json!({"data": {"generate": turn}}).to_string();
-        let chunk = json!([[3, [{"event": {"payloadJson": event}}]]]).to_string();
-        let wire = format!("{}\n{chunk}", chunk.len());
-        let got = Reader::default().feed(wire.as_bytes(), &spec.received, 1 << 20);
-        assert_eq!(got.len(), 1);
-        assert_eq!(got[0]["text"], "The Glomma.");
-        assert_eq!(got[0]["conversation"], "c_1");
-        assert_eq!(got[0]["done"], "COMPLETED");
+        let texts = [("Glåma 🏞", "STREAMING"), ("Glåma 🏞 — река", "COMPLETED")];
+        let mut wire = String::new();
+        for (text, phase) in texts {
+            let said = json!({"modelResponses": [{"textResponse": {"text": text}}]});
+            let turn = json!({"phase": phase, "conversationId": "c_1", "turn": {"response": said}});
+            let event = json!({"data": {"generate": turn}}).to_string();
+            let chunk = json!([[3, [{"event": {"payloadJson": event}}]]]).to_string();
+            wire += &format!("{}\n{chunk}", chunk.encode_utf16().count());
+        }
+        for step in [1, 7, wire.len()] {
+            let mut reader = Reader::default();
+            let pieces = wire.as_bytes().chunks(step);
+            let got: Vec<_> = pieces
+                .flat_map(|piece| reader.feed(piece, &spec.received, 1 << 20))
+                .collect();
+            assert_eq!(got.len(), 2, "in steps of {step}");
+            for (got, (text, phase)) in got.iter().zip(texts) {
+                assert_eq!((&got["text"], &got["done"]), (&text.into(), &phase.into()));
+                assert_eq!(got["conversation"], "c_1");
+            }
+        }
     }
 
     fn field(number: u64, value: &[u8]) -> Vec<u8> {

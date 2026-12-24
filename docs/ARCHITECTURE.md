@@ -80,6 +80,10 @@ readable, because such names are not secrets.
 **Repeated history.** Chat APIs resend the whole conversation each turn. Only
 the new turn is counted, classified and alerted on.
 
+**Whose request.** On Linux the kernel lists the owner of every connection. On
+Windows the agent's account may not look into other users' programs, so a
+second, very small service does only that and answers only the agent.
+
 **Identity.** Events carry a pseudonym. One table links it to a person. Groups
 below the minimum size are combined.
 

@@ -24,10 +24,10 @@ counsel and, where they exist, employee representatives:
 scripts/up.sh saiph.example.com
 ```
 
-This needs Docker with Compose, about 6 GB of disk while building, and a name that people and
-devices reach the server by. It builds the server and the agents, starts them
-with PostgreSQL and an HTTPS proxy, and prints a link for creating the
-administrator. The link works once. Without a name it runs on this computer
+This needs Docker with Compose, 4 GB of memory and about 6 GB of disk while
+building, and a name that people and devices reach the server by. It builds the
+server and the agents, starts them with PostgreSQL and an HTTPS proxy, and
+prints a link for creating the administrator. The link works once. Without a name it runs on this computer
 only, at `http://localhost:8080`.
 
 | Port | For | Open it to |
@@ -40,8 +40,11 @@ Otherwise browsers warn about it; `packaging/docker/Caddyfile` says how to use a
 certificate of your own.
 
 Settings are in `packaging/docker/server.toml`, passwords in `.env`. After a
-change: `docker compose up -d --force-recreate server`. To update: `git pull &&
-scripts/up.sh`.
+change: `docker compose up -d --force-recreate server`.
+
+To update: `git pull && scripts/up.sh`. Then run the installers on the devices
+again, and last accept the new list if *AI services* offers one: older agents
+only guess at formats they do not know.
 
 Back up the keys now, offline (see [Keys](#keys)):
 
@@ -116,11 +119,13 @@ to Chrome, Chromium, Edge and Brave through the policy
 firewall redirect, the inspection certificate, and policies for Chrome,
 Chromium, Edge, Brave and Firefox. Browsers from Flatpak do not read these.
 
-**Windows.** Windows 10 or Server 2019 and newer. `install.ps1` adds the
-service, the inspection certificate and a proxy script that sends only the
-catalogued AI services through the agent. Command-line tools are left out unless
-you add `-CommandLineTools`. Sign `saiph-agent.exe` before a wide rollout, or
-security software may stop it.
+**Windows.** Windows 10 or Server 2019 and newer. `install.ps1` adds the service
+`SaiphAgent`, which has no rights beyond its own folder, and `SaiphOwner`, which
+only tells it whose program made a request. It also adds the inspection
+certificate and a proxy script that sends only the catalogued AI services
+through the agent. Command-line tools are left out unless you add
+`-CommandLineTools`. Sign `saiph-agent.exe` before a wide rollout, or security
+software may stop it.
 
 **Removing it.** `/usr/share/saiph/uninstall.sh`, or `uninstall.ps1` in
 `C:\Program Files\Saiph`. Then *Revoke* the device in the console.

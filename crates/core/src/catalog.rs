@@ -160,6 +160,9 @@ pub enum RequestFormat {
     Form,
     /// The form-encoded RPC envelope of the Gemini web app.
     GeminiWeb,
+    /// Also stands for a format that only newer versions know. An agent must
+    /// not refuse a whole policy, which may tell it to stop, over one parser.
+    #[serde(other)]
     Heuristic,
 }
 
@@ -207,6 +210,9 @@ pub enum ResponseFormat {
     /// ChatGPT web: message snapshots, or JSON-patch style deltas.
     ChatgptWeb,
     GeminiWeb,
+    /// Also stands for a format that only newer versions know. An agent must
+    /// not refuse a whole policy, which may tell it to stop, over one parser.
+    #[serde(other)]
     Heuristic,
 }
 
@@ -581,6 +587,19 @@ fn jwt_claim(header: &str, path: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn formats_from_the_future_are_guessed() {
+        let mut newer = serde_json::to_value(Catalog::builtin()).unwrap();
+        for side in ["request", "response"] {
+            newer["parsers"]["openai-chat"][side]["format"] = "telepathy".into();
+        }
+        let read: Catalog = serde_json::from_value(newer).unwrap();
+        let parser = &read.parsers["openai-chat"];
+        assert_eq!(parser.request.format, RequestFormat::Heuristic);
+        assert_eq!(parser.response.format, ResponseFormat::Heuristic);
+        read.validate().unwrap();
+    }
 
     #[test]
     fn an_update_keeps_what_was_decided_here() {

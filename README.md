@@ -73,4 +73,24 @@ agent used 21 MB of memory and 5 ms of processor time per recorded request. It
 added about 8 ms to a recorded request and under 1 ms to any other. With a
 million recorded turns, the overview opened in 0.7 seconds.
 
-@@PROVEN@@
+## What is and is not proven
+
+| | State |
+|---|---|
+| Capture, redaction, delivery, alerts, roles, sign-in, retention, erasure, audit | Tested end to end by `cargo test`, against stand-ins for the AI services |
+| Backend from `scripts/up.sh` | Installed fresh and updated, with and without HTTPS |
+| Linux agent | Installed, updated and removed on Debian 12, Ubuntu 22.04 and 24.04, Fedora 43 and Arch, in containers with systemd |
+| Windows agent | Installed, used, updated and removed on Windows Server 2025 by every CI run. Not tried on Windows 10 or 11, nor with browsers there |
+| Gemini and ChatGPT in the browser | Recorded live without signing in. Signed in, ChatGPT uses another format, which is tested on written samples only |
+| Claude, GitHub Copilot and the public APIs | Tested on samples written from the known formats, not on live answers |
+| Microsoft Copilot, DeepSeek, Perplexity, Grok, Mistral, Qwen | *Provisional*: best guesses, because they need an account |
+| Browser extension | Works in Chromium on Linux, where claude.ai, Perplexity and Mistral turn the agent away. On Windows its installation is tested, not its use |
+| S3 storage, email, company sign-in | Tested with one S3 store, a test mail server and a stand-in identity provider |
+
+So try every service once on a pilot device, as [Operations](docs/OPERATIONS.md#going-live)
+says. The sites change without notice, and the console shows when one is no
+longer read correctly.
+
+Not built: macOS, clipboard and eBPF capture, transparent capture on Windows,
+blocking, and updating agents from the console. Programs that pin certificates
+are passed through and reported, not recorded.
