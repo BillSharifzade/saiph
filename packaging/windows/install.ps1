@@ -25,15 +25,15 @@ $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Saiph'
 $data = Join-Path $env:ProgramData 'Saiph'
 $exe = Join-Path $program 'saiph-agent.exe'
-$service = 'SaiphAgent'
-$account = "NT SERVICE\$service"
+$account = 'NT SERVICE\SaiphAgent'
+$services = 'SaiphAgent', 'SaiphOwner'
 if (-not $Gateway) { $Gateway = (Get-Content -Raw "$PSScriptRoot\gateway.txt").Trim() }
 
 if ((Get-AuthenticodeSignature "$PSScriptRoot\saiph-agent.exe").Status -ne 'Valid') {
     if ($RequireSignature) { throw 'saiph-agent.exe has no valid signature.' }
     Write-Warning 'saiph-agent.exe is not signed. Security software may block it; sign it before a wide rollout.'
 }
-if (Get-Service $service -ErrorAction SilentlyContinue) { Stop-Service $service }
+Get-Service $services -ErrorAction SilentlyContinue | Stop-Service
 New-Item -ItemType Directory -Force $program, $data, "$data\state" | Out-Null
 Copy-Item "$PSScriptRoot\saiph-agent.exe" $exe -Force
 Copy-Item "$PSScriptRoot\uninstall.ps1" $program -Force
@@ -43,15 +43,25 @@ Copy-Item "$PSScriptRoot\gateway-ca.pem" $data -Force
 $toml = "gateway = '$Gateway'`ngateway_ca = '$data\gateway-ca.pem'`n"
 [IO.File]::WriteAllText("$data\agent.toml", $toml)
 
-if (-not (Get-Service $service -ErrorAction SilentlyContinue)) {
-    New-Service -Name $service -BinaryPathName "`"$exe`" service" -StartupType Automatic `
+if (-not (Get-Service SaiphAgent -ErrorAction SilentlyContinue)) {
+    New-Service -Name SaiphAgent -BinaryPathName "`"$exe`" service" -StartupType Automatic `
         -DisplayName 'Saiph agent' `
         -Description 'Records use of AI services under the company monitoring policy. Run "saiph-agent status" to see what is covered.' | Out-Null
 }
 # A virtual account with no rights beyond its own directories.
-sc.exe config $service obj= $account | Out-Null
-sc.exe failure $service reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
-sc.exe failureflag $service 1 | Out-Null
+sc.exe config SaiphAgent obj= $account | Out-Null
+# The one thing that account cannot do: see whose program made a request. This
+# answers only that, and only to the agent. It gives up SYSTEM's privileges.
+if (-not (Get-Service SaiphOwner -ErrorAction SilentlyContinue)) {
+    New-Service -Name SaiphOwner -BinaryPathName "`"$exe`" owner-service" -StartupType Automatic `
+        -DisplayName 'Saiph agent: accounts' `
+        -Description 'Tells the Saiph agent which account a program belongs to.' | Out-Null
+}
+sc.exe privs SaiphOwner SeChangeNotifyPrivilege | Out-Null
+foreach ($service in $services) {
+    sc.exe failure $service reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
+    sc.exe failureflag $service 1 | Out-Null
+}
 
 # An update keeps the identity this device already has. Enrolling before the
 # permissions are set lets the administrator write the state.
@@ -109,6 +119,6 @@ if ($CommandLineTools) {
     [Environment]::SetEnvironmentVariable('NO_PROXY', 'localhost,127.0.0.1,::1', 'Machine')
 }
 
-Start-Service $service
+Start-Service $services
 Write-Host 'Installed. Programs that are open need a restart.'
 Write-Host "See what is recorded with: & '$exe' status"

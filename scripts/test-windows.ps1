@@ -68,8 +68,8 @@ try {
     Native { powershell -NoProfile -ExecutionPolicy Bypass -File install-command.ps1 } | Write-Host
     $exe = "$env:ProgramFiles\Saiph\saiph-agent.exe"
 
-    Check 'the service runs' ((Get-Service SaiphAgent).Status -eq 'Running')
-    Check 'under its own account' ((Get-CimInstance Win32_Service -Filter "Name='SaiphAgent'").StartName -eq 'NT SERVICE\SaiphAgent')
+    Check 'the services run' (-not (Get-Service SaiphAgent, SaiphOwner | Where-Object Status -ne 'Running'))
+    Check 'the agent under its own account' ((Get-CimInstance Win32_Service -Filter "Name='SaiphAgent'").StartName -eq 'NT SERVICE\SaiphAgent')
     Wait-For 'the policy arrived' { (Native { & $exe status }) -match 'AUP-1' }
     Native { & $exe status } | Write-Host
     $acl = (Get-Acl "$env:ProgramData\Saiph\state").Access | Where-Object { $_.IdentityReference -match 'Users|Everyone' }
@@ -111,7 +111,7 @@ try {
     Check 'an update keeps the identity' ((Get-Content -Raw "$env:ProgramData\Saiph\state\device.json") -eq $before)
 
     Native { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Saiph\uninstall.ps1" } | Write-Host
-    Wait-For 'the service is gone' { -not (Get-Service SaiphAgent -ErrorAction SilentlyContinue) }
+    Wait-For 'the services are gone' { -not (Get-Service SaiphAgent, SaiphOwner -ErrorAction SilentlyContinue) }
     Check 'the files are gone' (-not (Test-Path "$env:ProgramFiles\Saiph") -and -not (Test-Path "$env:ProgramData\Saiph"))
     Check 'the certificate is gone' (-not (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -Match 'Saiph'))
     Check 'the extension is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist').8877)

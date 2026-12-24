@@ -140,8 +140,8 @@ pub struct ParserSpec {
     pub response: ResponseSpec,
 }
 
-/// See [`crate::webchannel`]. Names stand for protobuf fields, which are given
-/// as numbers from the outside in, such as `2.9.1`.
+/// See [`crate::webchannel`]. Names stand for paths into the messages, or for
+/// protobuf fields as numbers from the outside in, such as `2.9.1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChannelSpec {
     /// Query parameter that ties the requests of one question together.
@@ -320,8 +320,8 @@ impl Catalog {
         for (name, parser) in &self.parsers {
             let fields = parser.channel.iter();
             for path in fields.flat_map(|c| c.sent.values().chain(c.received.values())) {
-                if !path.split('.').all(|n| n.parse::<u32>().is_ok()) {
-                    bail!("parser `{name}`: `{path}` is not a field, such as 2.9.1");
+                if path.split(['.', '|']).any(str::is_empty) {
+                    bail!("parser `{name}`: `{path}` is not a path");
                 }
             }
             for re in [

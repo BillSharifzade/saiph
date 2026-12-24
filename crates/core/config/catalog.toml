@@ -99,6 +99,12 @@ paths = ['^/v1/processSession$']
 parser = "gemini-channel"
 
 [[services.matchers]]
+hosts = ["geminiweb-pa.clients6.google.com"]
+methods = ["POST", "GET"]
+paths = ['^/v1/executeGraphqlStream$']
+parser = "gemini-graphql"
+
+[[services.matchers]]
 hosts = ["generativelanguage.googleapis.com"]
 paths = [':(streamGenerateContent|generateContent)$']
 parser = "gemini-api"
@@ -324,6 +330,24 @@ prompt = ["prompt"]
 deltas = [{ text = "text" }]
 done = ["done=1"]
 conversation = ["conversation"]
+
+# The same app, which gives some visitors another protocol.
+[parsers.gemini-graphql.channel]
+session = "SID"
+[parsers.gemini-graphql.channel.sent]
+prompt = "start.variablesJson|input.request.query.text"
+[parsers.gemini-graphql.channel.received]
+text = "event.payloadJson|data.generate.turn.response.modelResponses[0].textResponse.text"
+conversation = "event.payloadJson|data.generate.conversationId"
+model = "event.payloadJson|data.generate.turn.response.modelAttributionName"
+done = "event.payloadJson|data.generate.phase"
+[parsers.gemini-graphql.request]
+prompt = ["prompt"]
+[parsers.gemini-graphql.response]
+deltas = [{ text = "text" }]
+done = ["done=COMPLETED"]
+conversation = ["conversation"]
+model = ["model"]
 
 [parsers.gemini-api.request]
 model_in_path = '/models/([^:/]+):'

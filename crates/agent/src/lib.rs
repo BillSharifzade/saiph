@@ -11,6 +11,8 @@ pub mod gateway;
 pub mod hello;
 pub mod identity;
 pub mod intercept_ca;
+#[cfg(windows)]
+pub mod owner;
 pub mod proxy;
 pub mod state;
 pub mod supervisor;

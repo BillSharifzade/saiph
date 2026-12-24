@@ -1,0 +1,15 @@
+{
+  "host": "geminiweb-pa.clients6.google.com",
+  "method": "POST",
+  "path": "/v1/executeGraphqlStream",
+  "service": "gemini",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "prompt": "Name one river in Norway.",
+    "response": "The **Glomma**.",
+    "model": "3.5 Flash-Lite",
+    "conversation_id": "c_0123456789abcdef",
+    "truncated": false
+  }
+}

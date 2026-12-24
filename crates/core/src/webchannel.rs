@@ -1,8 +1,9 @@
 //! Reads Google's WebChannel, which the Gemini app talks over. Questions are
 //! form fields of short requests, answers arrive in pieces over one long
-//! request, and both are protobuf in base64. Which of the numbered fields
-//! mean what is in the catalog, see [`ChannelSpec`](crate::catalog::ChannelSpec).
+//! request, and both are JSON, or protobuf in base64. Which fields mean what
+//! is in the catalog, see [`ChannelSpec`](crate::catalog::ChannelSpec).
 
+use crate::parse::path::select;
 use base64::{
     Engine,
     alphabet::STANDARD,
@@ -22,7 +23,13 @@ pub type Names = BTreeMap<String, String>;
 pub fn sent(form: &[u8], names: &Names) -> Vec<Map<String, Value>> {
     url::form_urlencoded::parse(form)
         .filter(|(key, _)| key.starts_with("req") && key.ends_with("___data__"))
-        .filter_map(|(_, value)| message(&value, names))
+        .filter_map(|(_, value)| {
+            if value.starts_with('{') {
+                json(&serde_json::from_str(&value).ok()?, names)
+            } else {
+                protobuf(&value, names)
+            }
+        })
         .collect()
 }
 
@@ -58,8 +65,11 @@ impl Reader {
             };
             let arrays = serde_json::from_slice::<Vec<(u64, Value)>>(chunk).unwrap_or_default();
             for (_, payload) in &arrays {
-                let text = payload.get(0).and_then(Value::as_str);
-                found.extend(text.and_then(|t| message(t, names)));
+                found.extend(match payload.get(0) {
+                    Some(Value::String(encoded)) => protobuf(encoded, names),
+                    Some(object) => json(object, names),
+                    None => None,
+                });
             }
             self.waiting.drain(..line + 1 + length);
         }
@@ -71,7 +81,29 @@ impl Reader {
 }
 
 /// The named fields of one message, or `None` if it has none of them.
-fn message(encoded: &str, names: &Names) -> Option<Map<String, Value>> {
+fn json(message: &Value, names: &Names) -> Option<Map<String, Value>> {
+    let found = names
+        .iter()
+        .filter_map(|(name, path)| Some((name.clone(), inside(message, path)?)));
+    let out: Map<_, _> = found.collect();
+    (!out.is_empty()).then_some(out)
+}
+
+/// `|` stands for JSON inside a string: `event.payloadJson|data.text`.
+fn inside(message: &Value, path: &str) -> Option<Value> {
+    let (path, inner) = match path.split_once('|') {
+        Some((path, inner)) => (path, Some(inner)),
+        None => (path, None),
+    };
+    let found = *select(message, path).first()?;
+    match inner {
+        Some(inner) => inside(&serde_json::from_str(found.as_str()?).ok()?, inner),
+        None => Some(found.clone()),
+    }
+}
+
+/// The same for protobuf, where a path is made of field numbers.
+fn protobuf(encoded: &str, names: &Names) -> Option<Map<String, Value>> {
     let bytes = BASE64.decode(encoded.replace('-', "+").replace('_', "/"));
     let bytes = bytes.ok()?;
     let mut out = Map::new();
@@ -149,6 +181,7 @@ fn varint(rest: &mut &[u8]) -> Option<u64> {
 mod tests {
     use super::*;
     use crate::catalog::{Catalog, ChannelSpec};
+    use serde_json::json;
 
     fn spec() -> ChannelSpec {
         let mut catalog = Catalog::builtin();
@@ -167,6 +200,39 @@ mod tests {
         assert!(sent(b"count=1&ofs=2&req0___data__=IgIIAQ==", &spec().sent).is_empty());
         assert!(sent(b"req0___data__=////////", &spec().sent).is_empty());
         assert!(sent(&[0xff; 40], &spec().sent).is_empty());
+    }
+
+    #[test]
+    fn json_inside_json_is_read() {
+        let mut catalog = Catalog::builtin();
+        let parser = catalog.parsers.remove("gemini-graphql").unwrap();
+        let spec = parser.channel.unwrap();
+        let form = |message: Value| {
+            let mut form = url::form_urlencoded::Serializer::new(String::new());
+            form.append_pair("count", "1");
+            form.append_pair("req0___data__", &message.to_string());
+            form.finish()
+        };
+        let input = json!({"input": {"request": {"query": {"text": "Name one river."}}}});
+        let question = form(json!({"start": {"variablesJson": input.to_string()}}));
+        assert_eq!(
+            sent(question.as_bytes(), &spec.sent)[0]["prompt"],
+            "Name one river."
+        );
+        let settings = form(json!({"sessionRequest": {"initialRequest": {}}}));
+        assert!(sent(settings.as_bytes(), &spec.sent).is_empty());
+
+        let said = json!({"modelResponses": [{"textResponse": {"text": "The Glomma."}}]});
+        let turn =
+            json!({"phase": "COMPLETED", "conversationId": "c_1", "turn": {"response": said}});
+        let event = json!({"data": {"generate": turn}}).to_string();
+        let chunk = json!([[3, [{"event": {"payloadJson": event}}]]]).to_string();
+        let wire = format!("{}\n{chunk}", chunk.len());
+        let got = Reader::default().feed(wire.as_bytes(), &spec.received, 1 << 20);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["text"], "The Glomma.");
+        assert_eq!(got[0]["conversation"], "c_1");
+        assert_eq!(got[0]["done"], "COMPLETED");
     }
 
     fn field(number: u64, value: &[u8]) -> Vec<u8> {

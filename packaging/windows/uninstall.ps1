@@ -7,7 +7,6 @@
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Saiph'
 $data = Join-Path $env:ProgramData 'Saiph'
-$service = 'SaiphAgent'
 
 $settings = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings'
 if ((Get-ItemProperty $settings).AutoConfigURL -eq 'http://127.0.0.1:8877/proxy.pac') {
@@ -30,9 +29,11 @@ if (Test-Path $root) {
     $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $root).Thumbprint
     Remove-Item "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue
 }
-if (Get-Service $service -ErrorAction SilentlyContinue) {
-    Stop-Service $service
-    sc.exe delete $service | Out-Null
+foreach ($service in 'SaiphAgent', 'SaiphOwner') {
+    if (Get-Service $service -ErrorAction SilentlyContinue) {
+        Stop-Service $service
+        sc.exe delete $service | Out-Null
+    }
 }
 Remove-Item -Recurse -Force $program, $data -ErrorAction SilentlyContinue
 Write-Host 'Removed. Programs that are open need a restart.'

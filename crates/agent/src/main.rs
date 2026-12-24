@@ -44,6 +44,9 @@ enum Command {
     /// Entry point for the Windows service manager
     #[cfg(windows)]
     Service,
+    /// Entry point for the service that tells the agent who owns a process
+    #[cfg(windows)]
+    OwnerService,
 }
 
 fn main() -> Result<()> {
@@ -60,8 +63,10 @@ fn main() -> Result<()> {
         .init();
 
     #[cfg(windows)]
-    if matches!(cli.command, Command::Service) {
-        return windows_service_host::dispatch(cli.config);
+    match cli.command {
+        Command::Service => return windows_service_host::agent(cli.config),
+        Command::OwnerService => return windows_service_host::owner(),
+        _ => {}
     }
     let config = Config::load(&cli.config)?;
     if matches!(cli.command, Command::Extension) {
@@ -129,8 +134,9 @@ async fn stop_signal() {
 #[cfg(windows)]
 mod windows_service_host {
     use anyhow::Result;
-    use saiph_agent::{config::Config, supervisor::Agent, upstream::UpstreamOptions};
+    use saiph_agent::{config::Config, owner, supervisor::Agent, upstream::UpstreamOptions};
     use std::{ffi::OsString, path::PathBuf, sync::OnceLock, time::Duration};
+    use tokio::sync::watch::Receiver;
     use windows_service::{
         define_windows_service,
         service::{
@@ -141,14 +147,49 @@ mod windows_service_host {
         service_dispatcher,
     };
 
-    const NAME: &str = "SaiphAgent";
-    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+    enum Service {
+        Agent(PathBuf),
+        Owner,
+    }
+
+    impl Service {
+        fn name(&self) -> &'static str {
+            match self {
+                Self::Agent(_) => "SaiphAgent",
+                Self::Owner => "SaiphOwner",
+            }
+        }
+
+        async fn run(&self, mut stopped: Receiver<bool>) -> Result<()> {
+            let stop = async move {
+                let _ = stopped.wait_for(|s| *s).await;
+            };
+            match self {
+                Self::Agent(config) => {
+                    let config = Config::load(config)?;
+                    let agent = Agent::start(config, UpstreamOptions::default()).await?;
+                    agent.run(stop).await
+                }
+                Self::Owner => owner::serve(stop).await,
+            }
+        }
+    }
+
+    static SERVICE: OnceLock<Service> = OnceLock::new();
 
     define_windows_service!(ffi_main, service_main);
 
-    pub fn dispatch(config: PathBuf) -> Result<()> {
-        let _ = CONFIG.set(config);
-        service_dispatcher::start(NAME, ffi_main)?;
+    pub fn agent(config: PathBuf) -> Result<()> {
+        dispatch(Service::Agent(config))
+    }
+
+    pub fn owner() -> Result<()> {
+        dispatch(Service::Owner)
+    }
+
+    fn dispatch(service: Service) -> Result<()> {
+        let service = SERVICE.get_or_init(|| service);
+        service_dispatcher::start(service.name(), ffi_main)?;
         Ok(())
     }
 
@@ -159,8 +200,9 @@ mod windows_service_host {
     }
 
     fn host() -> Result<()> {
+        let service = SERVICE.get().expect("set before dispatch");
         let (stop, stopped) = tokio::sync::watch::channel(false);
-        let handle = service_control_handler::register(NAME, move |event| match event {
+        let handle = service_control_handler::register(service.name(), move |event| match event {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 let _ = stop.send(true);
                 ServiceControlHandlerResult::NoError
@@ -180,18 +222,9 @@ mod windows_service_host {
             })
         };
         report(ServiceState::Running, 0)?;
-        let config = CONFIG.get().expect("set before dispatch");
-        let result = Config::load(config).and_then(|config| {
-            tokio::runtime::Runtime::new()?.block_on(async {
-                let agent = Agent::start(config, UpstreamOptions::default()).await?;
-                let mut stopped = stopped;
-                agent
-                    .run(async move {
-                        let _ = stopped.wait_for(|s| *s).await;
-                    })
-                    .await
-            })
-        });
+        let result = tokio::runtime::Runtime::new()
+            .map_err(Into::into)
+            .and_then(|runtime| runtime.block_on(service.run(stopped)));
         // A failure code makes the configured recovery action restart us.
         report(ServiceState::Stopped, u32::from(result.is_err()))?;
         result

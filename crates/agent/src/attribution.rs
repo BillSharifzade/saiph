@@ -96,24 +96,20 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use crate::owner;
     use std::{ffi::c_void, net::SocketAddr, ptr::null_mut};
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HANDLE},
         NetworkManagement::IpHelper::{
             GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
             TCP_TABLE_OWNER_PID_ALL,
         },
         Networking::WinSock::AF_INET,
-        Security::{
-            GetTokenInformation, LookupAccountSidW, SidTypeUnknown, TOKEN_QUERY, TOKEN_USER,
-            TokenUser,
-        },
-        System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION},
     };
 
     /// The proxy only listens on 127.0.0.1, so the IPv4 table is enough.
     pub fn os_user(peer: SocketAddr) -> Option<String> {
-        account_of(process_of(peer)?)
+        let pid = process_of(peer)?;
+        owner::account_of(pid).or_else(|| owner::ask(pid))
     }
 
     fn process_of(peer: SocketAddr) -> Option<u32> {
@@ -153,66 +149,6 @@ mod platform {
                     && u16::from_be(r.dwLocalPort as u16) == peer.port()
             })
             .map(|r| r.dwOwningPid)
-    }
-
-    struct Owned(HANDLE);
-
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            // SAFETY: the handle was opened by this module and not yet closed.
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-
-    fn account_of(pid: u32) -> Option<String> {
-        // SAFETY: every pointer refers to a live local of sufficient size, and
-        // results are only read after the call that fills them succeeded.
-        unsafe {
-            let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if process.is_null() {
-                return None;
-            }
-            let process = Owned(process);
-            let mut token: HANDLE = null_mut();
-            if OpenProcessToken(process.0, TOKEN_QUERY, &mut token) == 0 {
-                return None;
-            }
-            let token = Owned(token);
-            let mut info = [0u64; 32];
-            let mut used = 0;
-            if GetTokenInformation(
-                token.0,
-                TokenUser,
-                info.as_mut_ptr().cast(),
-                size_of_val(&info) as u32,
-                &mut used,
-            ) == 0
-            {
-                return None;
-            }
-            let sid = (*info.as_ptr().cast::<TOKEN_USER>()).User.Sid;
-            let (mut name, mut domain) = ([0u16; 256], [0u16; 256]);
-            let (mut name_len, mut domain_len) = (256, 256);
-            let mut kind = SidTypeUnknown;
-            if LookupAccountSidW(
-                std::ptr::null(),
-                sid,
-                name.as_mut_ptr(),
-                &mut name_len,
-                domain.as_mut_ptr(),
-                &mut domain_len,
-                &mut kind,
-            ) == 0
-            {
-                return None;
-            }
-            let text = |s: &[u16], n: u32| String::from_utf16_lossy(&s[..n as usize]);
-            Some(format!(
-                r"{}\{}",
-                text(&domain, domain_len),
-                text(&name, name_len)
-            ))
-        }
     }
 }
 
