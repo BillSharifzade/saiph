@@ -183,6 +183,7 @@ mod tests {
             .unwrap();
         b.acknowledge(&batch).unwrap();
         assert_eq!(b.len().unwrap(), 1, "only what was sent is removed");
+        drop(b);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -204,6 +205,7 @@ mod tests {
             .unwrap();
         assert_eq!(rolled, Pushed::Stored { evicted: 1 });
         assert_eq!(b.len().unwrap(), 2);
+        drop(b);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 }
