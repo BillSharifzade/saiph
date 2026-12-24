@@ -1,0 +1,196 @@
+# The catalog a new installation starts with. After that the backend owns it:
+# edits are made in the console, versioned, signed and pushed to agents.
+#
+# Web endpoints are undocumented and drift. Each parser has sample payloads in
+# crates/core/corpus; add one whenever a mapping changes.
+
+[[services]]
+id = "claude"
+name = "Claude"
+vendor = "Anthropic"
+status = "validated"
+
+[[services.matchers]]
+hosts = ["claude.ai"]
+paths = ['^/api/organizations/[^/]+/chat_conversations/[^/]+/(retry_)?completion$']
+parser = "claude-web"
+
+[[services.matchers]]
+hosts = ["claude.ai"]
+paths = ['^/api/(organizations/)?[^/]+/(upload|convert_document)$', '^/api/organizations/[^/]+/conversations/[^/]+/wiggle/upload-file$']
+parser = "claude-web"
+kind = "upload"
+
+[[services.matchers]]
+hosts = ["api.anthropic.com"]
+paths = ['^/v1/messages$']
+parser = "anthropic-api"
+
+[[services.matchers]]
+hosts = ["api.anthropic.com"]
+paths = ['^/v1/files$']
+parser = "anthropic-api"
+kind = "upload"
+
+[[services]]
+id = "chatgpt"
+name = "ChatGPT"
+vendor = "OpenAI"
+status = "validated"
+
+[[services.personal_when]]
+header = "authorization"
+jwt_claim = ["https://api.openai.com/auth", "chatgpt_plan_type"]
+pattern = '^(free|go|plus|pro)$'
+
+[[services.matchers]]
+hosts = ["chatgpt.com", "chat.openai.com"]
+paths = ['^/backend-(api|anon)/(f/)?conversation$']
+parser = "chatgpt-web"
+
+[[services.matchers]]
+hosts = ["*.oaiusercontent.com"]
+methods = ["PUT", "POST"]
+parser = "chatgpt-web"
+kind = "upload"
+
+[[services.matchers]]
+hosts = ["api.openai.com"]
+paths = ['^/v1/chat/completions$']
+parser = "openai-chat"
+
+[[services.matchers]]
+hosts = ["api.openai.com"]
+paths = ['^/v1/responses$']
+parser = "openai-responses"
+
+[[services.matchers]]
+hosts = ["chatgpt.com"]
+paths = ['^/backend-api/codex/responses$']
+parser = "openai-responses"
+
+[[services.matchers]]
+hosts = ["api.openai.com"]
+paths = ['^/v1/files$']
+parser = "openai-chat"
+kind = "upload"
+
+[[services]]
+id = "gemini"
+name = "Gemini"
+vendor = "Google"
+status = "validated"
+
+[[services.matchers]]
+hosts = ["gemini.google.com"]
+paths = ['/BardFrontendService/StreamGenerate$', '\.BardFrontendService/StreamGenerate$']
+parser = "gemini-web"
+
+[[services.matchers]]
+hosts = ["generativelanguage.googleapis.com"]
+paths = [':(streamGenerateContent|generateContent)$']
+parser = "gemini-api"
+
+[[services]]
+id = "github-copilot"
+name = "GitHub Copilot"
+vendor = "GitHub"
+status = "validated"
+
+[[services.matchers]]
+hosts = ["api.githubcopilot.com", "*.githubcopilot.com"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services.matchers]]
+hosts = ["api.githubcopilot.com", "*.githubcopilot.com"]
+paths = ['/responses$']
+parser = "openai-responses"
+
+[parsers.generic.request]
+format = "heuristic"
+[parsers.generic.response]
+format = "heuristic"
+
+[parsers.claude-web.request]
+prompt = ["prompt"]
+context = ["attachments[*].extracted_content"]
+model = ["model"]
+conversation_in_path = '/chat_conversations/([^/]+)/'
+files = ["attachments[*]", "files[*]"]
+
+[parsers.claude-web.response]
+deltas = [
+  { when = "type=content_block_delta", text = "delta.text" },
+  { when = "type=completion", text = "completion" },
+]
+done = ["type=message_stop", "stop_reason=stop_sequence"]
+model = ["message.model", "model"]
+
+[parsers.anthropic-api.request]
+model = ["model"]
+turns = { list = ["messages"], role = "role", content = "content", answered_by = ["assistant"], ignore = ["system"] }
+
+[parsers.anthropic-api.response]
+text = ["content"]
+deltas = [{ when = "type=content_block_delta", text = "delta.text" }]
+done = ["type=message_stop"]
+model = ["message.model", "model"]
+tokens_in = [
+  "message.usage.input_tokens", "message.usage.cache_creation_input_tokens", "message.usage.cache_read_input_tokens",
+  "usage.input_tokens", "usage.cache_creation_input_tokens", "usage.cache_read_input_tokens",
+]
+tokens_out = ["usage.output_tokens"]
+
+[parsers.openai-chat.request]
+model = ["model"]
+turns = { list = ["messages"], role = "role", content = "content", answered_by = ["assistant"], ignore = ["system", "developer"] }
+
+[parsers.openai-chat.response]
+text = ["choices[0].message.content"]
+deltas = [{ text = "choices[0].delta.content" }]
+done = ["[DONE]", "choices[0].finish_reason=stop", "choices[0].finish_reason=length", "choices[0].finish_reason=tool_calls"]
+model = ["model"]
+tokens_in = ["usage.prompt_tokens"]
+tokens_out = ["usage.completion_tokens"]
+
+[parsers.openai-responses.request]
+prompt = ["input"]
+model = ["model"]
+conversation = ["conversation.id", "conversation", "prompt_cache_key"]
+turns = { list = ["input"], role = "role", content = "content", answered_by = ["assistant"], ignore = ["system", "developer"] }
+
+[parsers.openai-responses.response]
+text = ["output[*].content[*].text"]
+deltas = [{ when = "type=response.output_text.delta", text = "delta" }]
+done = ["type=response.completed", "type=response.incomplete", "type=response.failed"]
+model = ["response.model", "model"]
+tokens_in = ["response.usage.input_tokens", "usage.input_tokens"]
+tokens_out = ["response.usage.output_tokens", "usage.output_tokens"]
+
+[parsers.chatgpt-web.request]
+model = ["model"]
+conversation = ["conversation_id"]
+files = ["messages[*].metadata.attachments[*]"]
+turns = { list = ["messages"], role = "author.role", content = "content", answered_by = ["assistant"], ignore = ["system"] }
+
+[parsers.chatgpt-web.response]
+format = "chatgpt_web"
+done = ["[DONE]", "type=message_stream_complete"]
+
+[parsers.gemini-web.request]
+format = "gemini_web"
+[parsers.gemini-web.response]
+format = "gemini_web"
+
+[parsers.gemini-api.request]
+model_in_path = '/models/([^:/]+):'
+turns = { list = ["contents"], role = "role", content = "parts", answered_by = ["model"] }
+
+[parsers.gemini-api.response]
+text = ["candidates[0].content.parts"]
+deltas = [{ text = "candidates[0].content.parts" }]
+done = ["candidates[0].finishReason=STOP", "candidates[0].finishReason=MAX_TOKENS"]
+model = ["modelVersion"]
+tokens_in = ["usageMetadata.promptTokenCount"]
+tokens_out = ["usageMetadata.candidatesTokenCount"]

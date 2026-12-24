@@ -1,0 +1,1 @@
+{"action":"next","messages":[{"id":"u1","author":{"role":"user"},"content":{"content_type":"text","parts":["Plan a workshop"]},"metadata":{"attachments":[{"id":"file_1","name":"agenda.docx","size":20480,"mime_type":"application/vnd.openxmlformats"}]}}],"parent_message_id":"p1","model":"auto"}

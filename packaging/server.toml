@@ -1,0 +1,8 @@
+# /etc/saiph/server.toml
+database_url = "postgres:///saiph?host=/run/postgresql"
+key_dir = "/var/lib/saiph-server/keys"
+content_store = "file:///var/lib/saiph-server/content"
+# content_store = "s3://saiph-raw/prod"   # with AWS_ENDPOINT set for MinIO
+gateway_names = ["saiph-gateway.example.com"]
+gateway_listen = "0.0.0.0:8443"
+console_listen = "127.0.0.1:8080"

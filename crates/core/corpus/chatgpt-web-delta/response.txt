@@ -1,0 +1,25 @@
+event: delta_encoding
+data: "v1"
+
+event: delta
+data: {"p":"","o":"add","v":{"message":{"id":"u1","author":{"role":"user"},"content":{"content_type":"text","parts":["Plan a workshop"]},"status":"in_progress","metadata":{"model_slug":"gpt-5"}},"conversation_id":"conv-1"},"c":0}
+
+event: delta
+data: {"v":{"message":{"id":"a1","author":{"role":"assistant"},"content":{"content_type":"text","parts":[""]},"status":"in_progress","metadata":{"model_slug":"gpt-5"}},"conversation_id":"conv-1"},"c":1}
+
+event: delta
+data: {"p":"/message/content/parts/0","o":"append","v":"Start"}
+
+event: delta
+data: {"v":" with"}
+
+event: delta
+data: {"v":" goals"}
+
+event: delta
+data: {"p":"","o":"patch","v":[{"p":"/message/content/parts/0","o":"append","v":"."},{"p":"/message/status","o":"replace","v":"finished_successfully"}]}
+
+data: {"type":"message_stream_complete","conversation_id":"conv-1"}
+
+data: [DONE]
+

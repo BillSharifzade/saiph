@@ -1,0 +1,2 @@
+[{"candidates":[{"content":{"parts":[{"text":"Pan"}],"role":"model"}}]},
+{"candidates":[{"content":{"parts":[{"text":"j"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":11,"candidatesTokenCount":2},"modelVersion":"gemini-2.5-pro"}]

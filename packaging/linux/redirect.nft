@@ -1,0 +1,23 @@
+# Sends outbound HTTPS through the local agent. Loaded and removed by the
+# service unit. The agent decrypts catalogued AI hosts and passes every other
+# connection on without reading it.
+
+table inet saiph
+delete table inet saiph
+
+table inet saiph {
+	chain to_agent {
+		type nat hook output priority -100; policy accept;
+		# The agent's own connections, or they would loop.
+		meta skuid "saiph" return
+		ip daddr 127.0.0.0/8 return
+		ip6 daddr ::1 return
+		tcp dport 443 redirect to :8878
+	}
+
+	chain no_quic {
+		type filter hook output priority 0; policy accept;
+		# HTTP/3 cannot be redirected. Browsers fall back to TCP at once.
+		oifname != "lo" udp dport 443 reject with icmpx port-unreachable
+	}
+}

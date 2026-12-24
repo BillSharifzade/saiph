@@ -1,0 +1,6 @@
+# /etc/saiph/agent.toml
+gateway = "https://saiph-gateway.example.com:8443"
+# Copied from the backend's key directory. It is not secret.
+gateway_ca = "/etc/saiph/gateway-ca.pem"
+listen = "127.0.0.1:8877"
+transparent_listen = "127.0.0.1:8878"

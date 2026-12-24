@@ -1,0 +1,19 @@
+//! The endpoint agent. See `docs/ARCHITECTURE.md` for how the parts fit.
+
+pub mod attribution;
+pub mod buffer;
+pub mod capture;
+pub mod config;
+pub mod control;
+pub mod gateway;
+pub mod hello;
+pub mod identity;
+pub mod intercept_ca;
+pub mod proxy;
+pub mod state;
+pub mod supervisor;
+mod tls;
+pub mod upload;
+pub mod upstream;
+
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");

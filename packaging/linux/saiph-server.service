@@ -1,0 +1,25 @@
+[Unit]
+Description=Saiph backend
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=saiph-server
+ExecStart=/usr/bin/saiph-server serve
+Restart=always
+RestartSec=5
+StateDirectory=saiph-server
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

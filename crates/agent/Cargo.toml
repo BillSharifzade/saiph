@@ -1,0 +1,49 @@
+[package]
+name = "saiph-agent"
+description = "Endpoint agent: captures and redacts AI-service traffic on managed devices"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+saiph-core.workspace = true
+anyhow.workspace = true
+arc-swap.workspace = true
+base64.workspace = true
+brotli = "8"
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+flate2 = "1"
+futures-util.workspace = true
+hex.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
+rusqlite = { version = "0.43", features = ["bundled"] }
+rustls.workspace = true
+rustls-native-certs = "0.8"
+serde.workspace = true
+serde_json.workspace = true
+time = "0.3"
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true
+zstd = "0.13"
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["user", "socket", "net", "hostname"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Security", "Win32_System_Threading"] }

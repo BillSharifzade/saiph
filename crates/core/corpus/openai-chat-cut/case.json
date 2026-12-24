@@ -1,0 +1,14 @@
+{
+  "host": "api.githubcopilot.com",
+  "method": "POST",
+  "path": "/chat/completions",
+  "service": "github-copilot",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "model": "gpt-5-mini",
+    "prompt": "Write a haiku",
+    "response": "Snow on",
+    "truncated": true
+  }
+}

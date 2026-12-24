@@ -1,0 +1,324 @@
+//! The whole platform on this machine, filled with invented people and
+//! prompts. The sample prompts really pass through the agent; the volume
+//! around them is generated in the database. Nothing leaves loopback, and
+//! everything is deleted on exit.
+//!
+//!     cargo run -p saiph-e2e --example demo
+
+use anyhow::Result;
+use saiph_e2e::World;
+use saiph_server::auth::{self, Role};
+use serde_json::json;
+
+const TEAMS: [&str; 6] = [
+    "Engineering",
+    "Finance",
+    "Legal",
+    "Marketing",
+    "Customer support",
+    "People",
+];
+const FIRST: [&str; 10] = [
+    "Aziza",
+    "Bakhtiyor",
+    "Chinara",
+    "Daler",
+    "Elena",
+    "Farrukh",
+    "Gulnora",
+    "Hamid",
+    "Irina",
+    "Jamshed",
+];
+const LAST: [&str; 8] = [
+    "Akhmedova",
+    "Boymatov",
+    "Chernov",
+    "Davlatov",
+    "Ergasheva",
+    "Fayzullo",
+    "Gromova",
+    "Ibragimov",
+];
+
+/// Prompt, answer, and the team it plausibly comes from.
+const PROMPTS: [(&str, &str, &str); 12] = [
+    (
+        "Why does this deploy fail? AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE is set in the pipeline.",
+        "The key is set, but the secret is missing. Rotate this key, since it has now been shared.",
+        "Engineering",
+    ),
+    (
+        "Rewrite this for the client: Dear a.karimov@corp.example, your card 4111 1111 1111 1111 was charged twice.",
+        "Dear customer, we found a duplicate charge and have refunded it.",
+        "Customer support",
+    ),
+    (
+        "Refactor this function so it does not allocate:\nfn total(items: &[Item]) -> u64 { items.iter().map(|i| i.price).collect::<Vec<_>>().iter().sum() }",
+        "Sum the iterator directly: items.iter().map(|i| i.price).sum()",
+        "Engineering",
+    ),
+    (
+        "Summarize the liability clause in this supplier agreement and list what we should renegotiate before signing.",
+        "Liability is capped at the annual fee. Consider carving out data breaches.",
+        "Legal",
+    ),
+    (
+        "Our connection string postgres://billing:Tr0ub4dor@db.internal/prod times out, what should I check?",
+        "Check the pool size, then DNS. Replace the password, as it is now exposed.",
+        "Engineering",
+    ),
+    (
+        "Draft three subject lines for the spring newsletter to existing customers.",
+        "1. Spring is here 2. What is new this month 3. A small thank-you",
+        "Marketing",
+    ),
+    (
+        "Explain the difference between accrual and cash accounting for the budget review.",
+        "Accrual records revenue when it is earned; cash records it when it is paid.",
+        "Finance",
+    ),
+    (
+        "Translate this onboarding email into Russian and keep the tone friendly.",
+        "Добро пожаловать в команду!",
+        "People",
+    ),
+    (
+        "Is IBAN DE89370400440532013000 formatted correctly for the payroll file?",
+        "Yes, the length and the check digits are valid.",
+        "Finance",
+    ),
+    (
+        "Write a SQL query that finds customers with no orders in the last 90 days.",
+        "SELECT c.id FROM customers c LEFT JOIN orders o ON o.customer_id = c.id AND o.created_at > now() - interval '90 days' WHERE o.id IS NULL;",
+        "Engineering",
+    ),
+    (
+        "Prepare interview questions for a payroll specialist, including salary expectations.",
+        "1. Which payroll systems have you used?",
+        "People",
+    ),
+    (
+        "Confidential: draft talking points for the acquisition of our second-largest competitor next quarter.",
+        "1. Combined market share 2. Timeline 3. Customer commitments",
+        "Finance",
+    ),
+];
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let port = std::env::args()
+        .nth(1)
+        .map_or(Ok(8080), |p| p.parse::<u16>())?;
+    println!("Starting PostgreSQL, the backend and an agent...");
+    let w = World::start_at(true, ([127, 0, 0, 1], port).into()).await?;
+    w.change(|d| {
+        for service in &mut d.catalog.services {
+            service.sanctioned = matches!(service.id.as_str(), "claude" | "github-copilot");
+        }
+        Ok(())
+    })
+    .await?;
+    let db = &w.db;
+
+    let mut people = Vec::new();
+    for n in 0..72_usize {
+        let (first, last) = (FIRST[n % 10], LAST[(n / 10 + n) % 8]);
+        // Larger teams first; the last one stays under the minimum group size.
+        let team = [0, 0, 0, 4, 4, 1, 3, 2, 1][n % 9];
+        people.push((
+            format!(
+                "{}.{}{n}@corp.example",
+                first.to_lowercase(),
+                last.to_lowercase()
+            ),
+            format!("{first} {last}"),
+            TEAMS[team],
+        ));
+    }
+    for (n, name) in ["Nodira Yusupova", "Oleg Petrov", "Parvina Saidova"]
+        .iter()
+        .enumerate()
+    {
+        people.push((
+            format!("people{n}@corp.example"),
+            (*name).to_owned(),
+            TEAMS[5],
+        ));
+    }
+    for team in TEAMS {
+        sqlx::query("INSERT INTO teams (name) VALUES ($1)")
+            .bind(team)
+            .execute(db)
+            .await?;
+    }
+    for (email, name, team) in &people {
+        let id = uuid::Uuid::now_v7();
+        sqlx::query("INSERT INTO people (id, pseud, email, full_name, team_id) SELECT $1, $2, $3, $4, id FROM teams WHERE name = $5")
+            .bind(id)
+            .bind(w.app.keys.pseudonym(id))
+            .bind(email)
+            .bind(name)
+            .bind(*team)
+            .execute(db)
+            .await?;
+    }
+
+    let client = w.client(&w.interception_root);
+    for (prompt, answer, _) in PROMPTS {
+        let reply = json!({"model": "claude-sonnet-5-6", "content": [{"type": "text", "text": answer}],
+                           "usage": {"input_tokens": prompt.len() / 4, "output_tokens": answer.len() / 4}});
+        w.answer(
+            "api.anthropic.com",
+            200,
+            "application/json",
+            &[&reply.to_string()],
+        );
+        client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("content-type", "application/json")
+            .body(json!({"model": "claude-sonnet-5-6", "messages": [{"role": "user", "content": prompt}]}).to_string())
+            .send()
+            .await?
+            .bytes()
+            .await?;
+    }
+    w.stored(PROMPTS.len() as i64).await?;
+
+    // The prompts above came from one device; give each a plausible author.
+    let ids: Vec<(uuid::Uuid,)> =
+        sqlx::query_as("SELECT id FROM interactions ORDER BY occurred_at")
+            .fetch_all(db)
+            .await?;
+    for (n, ((id,), (_, _, team))) in ids.iter().zip(PROMPTS).enumerate() {
+        sqlx::query(
+            "WITH who AS (SELECT p.pseud, p.team_id FROM people p JOIN teams t ON t.id = p.team_id
+                          WHERE t.name = $2 ORDER BY p.pseud OFFSET $3 LIMIT 1),
+                  i AS (UPDATE interactions SET pseud = who.pseud, team_id = who.team_id,
+                               occurred_at = now() - $4 * interval '7 hours' FROM who WHERE id = $1)
+             UPDATE alerts SET pseud = who.pseud, first_seen_at = now() - $4 * interval '7 hours',
+                    last_seen_at = now() - $4 * interval '7 hours' FROM who WHERE interaction_id = $1",
+        )
+        .bind(id)
+        .bind(team)
+        .bind((n % 3) as i64)
+        .bind(n as f64 * 0.7 + 0.1)
+        .execute(db)
+        .await?;
+    }
+    sqlx::query("DELETE FROM accounts").execute(db).await?;
+    sqlx::query("DELETE FROM people WHERE email IS NULL")
+        .execute(db)
+        .await?;
+    for (n, (host, os)) in [
+        ("FIN-LT-0147", "Windows 11"),
+        ("ENG-WS-0032", "Ubuntu 24.04"),
+        ("LEG-LT-0009", "Windows 11"),
+        ("MKT-LT-0211", "Windows 11"),
+        ("SUP-VDI-0418", "Windows 11"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        sqlx::query(
+            "INSERT INTO devices (id, hostname, os, cert_fingerprint, agent_version, policy_version, health, last_seen_at)
+             SELECT 'dv_demo' || $1, $2, $3, 'demo' || $1, agent_version, policy_version - ($1 = 3)::int, health,
+                    now() - CASE WHEN $1 = 4 THEN interval '3 days' ELSE $1 * interval '40 seconds' END
+             FROM devices WHERE id = $4",
+        )
+        .bind(n as i32)
+        .bind(host)
+        .bind(os)
+        .bind(&w.device_id)
+        .execute(db)
+        .await?;
+    }
+    sqlx::query(VOLUME).execute(db).await?;
+    sqlx::query(
+        "INSERT INTO usage_daily SELECT occurred_at::date, coalesce(team_id, 0), service, channel, coalesce(topic, 'none'), count(*)
+         FROM interactions GROUP BY 1, 2, 3, 4, 5
+         ON CONFLICT (day, team_id, service, channel, topic) DO UPDATE SET interactions = excluded.interactions",
+    )
+    .execute(db)
+    .await?;
+    sqlx::query(
+        "INSERT INTO usage_daily SELECT (date_trunc('month', now()) - m * interval '1 month')::date, 1, 'claude', 'web', 'code', 3600 - m * 260
+         FROM generate_series(3, 11) m
+         ON CONFLICT (day, team_id, service, channel, topic) DO UPDATE SET interactions = excluded.interactions",
+    )
+    .execute(db)
+    .await?;
+
+    println!("\nConsole: http://localhost:{port}   (invented data)\n");
+    let engineering: i32 = sqlx::query_scalar("SELECT id FROM teams WHERE name = 'Engineering'")
+        .fetch_one(db)
+        .await?;
+    // Someone with enough history to fill the "My data" page.
+    let employee: String = sqlx::query_scalar(
+        "SELECT email FROM people JOIN interactions USING (pseud) GROUP BY 1 ORDER BY count(content_ref) DESC, count(*) DESC LIMIT 1",
+    )
+    .fetch_one(db)
+    .await?;
+    for (role, email) in [
+        (Role::Executive, "executive"),
+        (Role::Lead, "lead"),
+        (Role::Enablement, "enablement"),
+        (Role::Security, "security"),
+        (Role::Platform, "platform"),
+        (Role::Admin, "admin"),
+        (Role::Auditor, "auditor"),
+        (Role::Employee, ""),
+    ] {
+        let email = if email.is_empty() {
+            employee.clone()
+        } else {
+            format!("{email}@corp.example")
+        };
+        let password = auth::create_user(
+            &w.app,
+            "demo",
+            &email,
+            role,
+            (role == Role::Lead).then_some(engineering),
+        )
+        .await?;
+        println!("  {:<22} {email:<34} {password}", role.label());
+    }
+    println!("\nPress Ctrl+C to stop and delete everything.");
+    tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+/// Ninety days of traffic with a weekly rhythm and slow growth.
+const VOLUME: &str = "
+WITH p AS (SELECT pseud, team_id, (SELECT name FROM teams t WHERE t.id = team_id) AS team,
+                  row_number() OVER (ORDER BY pseud) AS n FROM people WHERE email IS NOT NULL),
+     d AS (SELECT generate_series(0, 89) AS ago),
+     slots AS (
+        SELECT p.*, d.ago, s, random() AS a, random() AS b, random() AS c, random() AS e
+        FROM p, d, LATERAL generate_series(1, (random() * (3 + p.n % 7) * (1.3 - d.ago / 140.0)
+             * CASE WHEN extract(isodow FROM now() - d.ago * interval '1 day') > 5 THEN 0.12 ELSE 1 END
+             * (p.n % 5 > 0)::int)::int) s),
+     drawn AS (
+        SELECT *, CASE team
+            WHEN 'Engineering' THEN (ARRAY['code','code','code','code','data-analysis','writing','other'])[1 + floor(c * 7)::int]
+            WHEN 'Finance' THEN (ARRAY['finance','finance','data-analysis','writing','other'])[1 + floor(c * 5)::int]
+            WHEN 'Legal' THEN (ARRAY['legal','legal','writing','other'])[1 + floor(c * 4)::int]
+            WHEN 'Marketing' THEN (ARRAY['marketing','writing','writing','other'])[1 + floor(c * 4)::int]
+            WHEN 'People' THEN (ARRAY['hr','writing'])[1 + floor(c * 2)::int]
+            ELSE (ARRAY['support','support','writing','other'])[1 + floor(c * 4)::int] END AS topic,
+          CASE WHEN team = 'Engineering' AND a < 0.35 THEN 'github-copilot'
+               WHEN a < 0.62 THEN 'claude' WHEN a < 0.92 THEN 'chatgpt' ELSE 'gemini' END AS service
+        FROM slots)
+INSERT INTO interactions (id, occurred_at, pseud, team_id, device_id, service, model, channel, app, kind, parse,
+    conversation_id, http_status, duration_ms, prompt_chars, response_chars, topic, intent, language, sensitivity, data_categories)
+SELECT gen_random_uuid(), least(now(), date_trunc('day', now()) - ago * interval '1 day' + interval '8 hours' + b * interval '9 hours'),
+    pseud, team_id, (SELECT id FROM devices ORDER BY id LIMIT 1), service, NULL,
+    CASE WHEN service = 'github-copilot' OR (team = 'Engineering' AND e < 0.3) THEN 'cli' WHEN e < 0.45 THEN 'desktop' ELSE 'web' END,
+    NULL, 'chat', CASE WHEN e < 0.985 THEN 'mapped' ELSE 'heuristic' END, pseud || ago || '-' || s / 9, 200, 1500 + (b * 9000)::int,
+    40 + (a * 1800)::int, 100 + (b * 4000)::int, topic, (ARRAY['generate','explain','fix','analyze'])[1 + floor(b * 4)::int], 'en',
+    x.level, CASE WHEN x.level < 2 THEN '{}'::text[] ELSE
+        CASE topic WHEN 'code' THEN ARRAY['source_code'] WHEN 'finance' THEN ARRAY['financial'] WHEN 'legal' THEN ARRAY['contract']
+             WHEN 'support' THEN ARRAY['customer_pii'] ELSE ARRAY['internal_strategy'] END END
+FROM drawn, LATERAL (SELECT CASE WHEN e > 0.96 THEN 2 WHEN e > 0.85 THEN 1 ELSE 0 END AS level) x
+";

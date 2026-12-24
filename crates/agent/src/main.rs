@@ -1,0 +1,191 @@
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use saiph_agent::{
+    VERSION,
+    config::{Config, DEFAULT_CONFIG, default_status_file},
+    control::StatusReport,
+    identity,
+    supervisor::Agent,
+    upstream::UpstreamOptions,
+};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "saiph-agent",
+    version,
+    about = "Records use of AI services on managed devices"
+)]
+struct Cli {
+    #[arg(long, global = true, default_value = DEFAULT_CONFIG)]
+    config: PathBuf,
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Register this device, using a one-time token from the console
+    Enroll {
+        /// Read from SAIPH_ENROLL_TOKEN if omitted, which keeps it out of `ps`
+        #[arg(long, env = "SAIPH_ENROLL_TOKEN", hide_env_values = true)]
+        token: String,
+    },
+    /// Run in the foreground, as the service manager does
+    Run,
+    /// Show what is monitored on this device. Works for every user
+    Status {
+        #[arg(long, default_value_os_t = default_status_file())]
+        file: PathBuf,
+    },
+    /// Entry point for the Windows service manager
+    #[cfg(windows)]
+    Service,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    if let Command::Status { file } = &cli.command {
+        return status(file);
+    }
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_env("SAIPH_LOG")
+                .unwrap_or_else(|_| "info".into()),
+        )
+        .with_ansi(false)
+        .init();
+
+    #[cfg(windows)]
+    if matches!(cli.command, Command::Service) {
+        return windows_service_host::dispatch(cli.config);
+    }
+    let config = Config::load(&cli.config)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        // A background service should not compete for every core.
+        .worker_threads(2)
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        match cli.command {
+            Command::Enroll { token } => {
+                let id = identity::enroll(&config, &token).await?;
+                println!("Enrolled as {id}.");
+                println!(
+                    "Install this root in the device trust store: {}",
+                    config.state_dir.join("interception-root.pem").display()
+                );
+                Ok(())
+            }
+            _ => {
+                let agent = Agent::start(config, UpstreamOptions::default()).await?;
+                agent.run(stop_signal()).await
+            }
+        }
+    })
+}
+
+fn status(file: &PathBuf) -> Result<()> {
+    let bytes = std::fs::read(file)
+        .with_context(|| format!("reading {}; is the agent running?", file.display()))?;
+    let s: StatusReport = serde_json::from_slice(&bytes)?;
+    println!("Saiph agent {VERSION}, device {}", s.device_id);
+    println!("Updated      {}", s.updated_at.format("%Y-%m-%d %H:%M UTC"));
+    if s.capturing {
+        println!("Recording    use of {}", s.services.join(", "));
+    } else {
+        println!("Recording    off");
+    }
+    match (s.notice_reference, s.notice_url) {
+        (Some(r), Some(url)) => println!("Policy       {r}, {url}"),
+        (Some(r), None) => println!("Policy       {r}"),
+        _ => println!("Policy       no monitoring notice in effect"),
+    }
+    Ok(())
+}
+
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).expect("signal handlers can be installed");
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(windows)]
+mod windows_service_host {
+    use anyhow::Result;
+    use saiph_agent::{config::Config, supervisor::Agent, upstream::UpstreamOptions};
+    use std::{ffi::OsString, path::PathBuf, sync::OnceLock, time::Duration};
+    use windows_service::{
+        define_windows_service,
+        service::{
+            ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus,
+            ServiceType,
+        },
+        service_control_handler::{self, ServiceControlHandlerResult},
+        service_dispatcher,
+    };
+
+    const NAME: &str = "SaiphAgent";
+    static CONFIG: OnceLock<PathBuf> = OnceLock::new();
+
+    define_windows_service!(ffi_main, service_main);
+
+    pub fn dispatch(config: PathBuf) -> Result<()> {
+        let _ = CONFIG.set(config);
+        service_dispatcher::start(NAME, ffi_main)?;
+        Ok(())
+    }
+
+    fn service_main(_: Vec<OsString>) {
+        if let Err(e) = host() {
+            tracing::error!("service: {e:#}");
+        }
+    }
+
+    fn host() -> Result<()> {
+        let (stop, stopped) = tokio::sync::watch::channel(false);
+        let handle = service_control_handler::register(NAME, move |event| match event {
+            ServiceControl::Stop | ServiceControl::Shutdown => {
+                let _ = stop.send(true);
+                ServiceControlHandlerResult::NoError
+            }
+            ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
+            _ => ServiceControlHandlerResult::NotImplemented,
+        })?;
+        let report = |state, exit| {
+            handle.set_service_status(ServiceStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: state,
+                controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                exit_code: ServiceExitCode::Win32(exit),
+                checkpoint: 0,
+                wait_hint: Duration::from_secs(10),
+                process_id: None,
+            })
+        };
+        report(ServiceState::Running, 0)?;
+        let config = CONFIG.get().expect("set before dispatch");
+        let result = Config::load(config).and_then(|config| {
+            tokio::runtime::Runtime::new()?.block_on(async {
+                let agent = Agent::start(config, UpstreamOptions::default()).await?;
+                let mut stopped = stopped;
+                agent
+                    .run(async move {
+                        let _ = stopped.wait_for(|s| *s).await;
+                    })
+                    .await
+            })
+        });
+        // A failure code makes the configured recovery action restart us.
+        report(ServiceState::Stopped, u32::from(result.is_err()))?;
+        result
+    }
+}

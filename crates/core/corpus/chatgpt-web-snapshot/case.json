@@ -1,0 +1,15 @@
+{
+  "host": "chatgpt.com",
+  "method": "POST",
+  "path": "/backend-api/conversation",
+  "service": "chatgpt",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "model": "gpt-5",
+    "conversation_id": "conv-2",
+    "prompt": "Hi again",
+    "response": "Hello!",
+    "truncated": true
+  }
+}

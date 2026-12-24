@@ -1,0 +1,1 @@
+{"model":"gpt-5-mini","stream":true,"messages":[{"role":"user","content":"Write a haiku"}]}

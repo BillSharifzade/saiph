@@ -1,0 +1,17 @@
+{
+  "host": "api.anthropic.com",
+  "method": "POST",
+  "path": "/v1/messages",
+  "service": "claude",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "model": "claude-sonnet-5-6",
+    "prompt": "Now fix it",
+    "context": "fn main() { let x = 1; }",
+    "response": "The fix is one line.",
+    "tokens_in": 2112,
+    "tokens_out": 42,
+    "truncated": false
+  }
+}

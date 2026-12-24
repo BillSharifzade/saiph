@@ -1,0 +1,40 @@
+[package]
+name = "saiph-server"
+description = "Backend: ingestion gateway, processing workers and role-scoped console"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+saiph-core.workspace = true
+anyhow.workspace = true
+arc-swap.workspace = true
+argon2 = { version = "0.5", features = ["std"] }
+axum = { version = "0.8", features = ["macros"] }
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+csv = "1"
+futures-util.workspace = true
+hex.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+maud = { version = "0.27", features = ["axum"] }
+object_store = { version = "0.12", features = ["aws", "fs"] }
+rcgen.workspace = true
+regex.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "chrono", "uuid", "json"] }
+time = "0.3"
+tokio.workspace = true
+tokio-rustls.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+x509-parser.workspace = true

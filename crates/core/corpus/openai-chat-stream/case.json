@@ -1,0 +1,17 @@
+{
+  "host": "api.openai.com",
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "service": "chatgpt",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "model": "gpt-4o-2024-08-06",
+    "prompt": "Which port?",
+    "context": "",
+    "response": "UDP 443.",
+    "tokens_in": 31,
+    "tokens_out": 4,
+    "truncated": false
+  }
+}

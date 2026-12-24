@@ -1,0 +1,18 @@
+{
+  "host": "api.openai.com",
+  "method": "POST",
+  "path": "/v1/responses",
+  "service": "chatgpt",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "model": "gpt-5",
+    "conversation_id": "thread-77",
+    "prompt": "",
+    "context": "Cargo.toml\nsrc",
+    "response": "Two entries.",
+    "tokens_in": 120,
+    "tokens_out": 5,
+    "truncated": false
+  }
+}
