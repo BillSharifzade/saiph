@@ -53,8 +53,10 @@ struct Totals {
     previous: i64,
 }
 
-#[derive(FromRow)]
+#[derive(Clone, FromRow)]
 struct Group {
+    /// The column this counts.
+    by: String,
     name: String,
     interactions: i64,
     people: i64,
@@ -66,6 +68,7 @@ fn fold_small(groups: Vec<Group>, min: i64) -> Vec<Group> {
     let rest: i64 = small.iter().map(|g| g.interactions).sum();
     if rest > 0 {
         shown.push(Group {
+            by: String::new(),
             name: String::new(),
             interactions: rest,
             people: 0,
@@ -74,25 +77,60 @@ fn fold_small(groups: Vec<Group>, min: i64) -> Vec<Group> {
     shown
 }
 
-/// Counts by one column, written out so that every query is a fixed string.
-macro_rules! by {
-    ($app:expr, $scope:expr, $column:literal) => {{
-        let rows: Vec<Group> = sqlx::query_as(concat!(
-            "SELECT ",
-            $column,
-            " AS name, count(*) AS interactions, count(DISTINCT pseud) AS people FROM interactions
-             WHERE occurred_at >= now() - make_interval(days => $1)
-               AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3) AND ",
-            $column,
-            " IS NOT NULL GROUP BY 1 ORDER BY 2 DESC LIMIT 40"
-        ))
-        .bind($scope.days)
-        .bind($scope.team)
-        .bind($scope.person)
-        .fetch_all(&$app.db)
-        .await?;
-        fold_small(rows, $scope.min)
-    }};
+/// Every figure of a usage page. Counting combinations first and summing them
+/// up afterwards reads the events once instead of once per chart.
+struct Usage {
+    totals: Totals,
+    daily: Vec<(NaiveDate, i64)>,
+    groups: Vec<Group>,
+    min: i64,
+}
+
+impl Usage {
+    async fn of(app: &App, scope: Scope<'_>) -> Result<Self, Fail> {
+        let groups = sqlx::query_as(
+            "WITH u AS MATERIALIZED (
+                 SELECT pseud, topic, intent, service, model, channel, language, count(*) AS n
+                 FROM interactions WHERE occurred_at >= now() - make_interval(days => $1)
+                 AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
+                 GROUP BY 1, 2, 3, 4, 5, 6, 7)
+             SELECT v.by, v.name, sum(n)::bigint AS interactions, count(DISTINCT pseud) AS people
+             FROM u CROSS JOIN LATERAL (VALUES ('topic', topic), ('intent', intent), ('service', service),
+                  ('model', model), ('channel', channel), ('language', language)) v(by, name)
+             WHERE v.name IS NOT NULL GROUP BY 1, 2 ORDER BY 3 DESC",
+        )
+        .bind(scope.days)
+        .bind(scope.team)
+        .bind(scope.person)
+        .fetch_all(&app.db);
+        let daily = sqlx::query_as(
+            "SELECT d::date, coalesce(n, 0) FROM generate_series(
+                    (now() AT TIME ZONE 'UTC')::date - ($1 - 1), (now() AT TIME ZONE 'UTC')::date, '1 day') d
+             LEFT JOIN (SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day, count(*) AS n
+                        FROM interactions WHERE occurred_at >= now() - make_interval(days => $1)
+                        AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
+                        GROUP BY 1) i ON i.day = d::date ORDER BY 1",
+        )
+        .bind(scope.days)
+        .bind(scope.team)
+        .bind(scope.person)
+        .fetch_all(&app.db);
+        let (totals, daily, groups) =
+            tokio::try_join!(totals(app, scope), async { Ok(daily.await?) }, async {
+                Ok(groups.await?)
+            })?;
+        Ok(Self {
+            totals,
+            daily,
+            groups,
+            min: scope.min,
+        })
+    }
+
+    fn by(&self, column: &str) -> Vec<Group> {
+        let fitting = self.groups.iter().filter(|g| g.by == column);
+        fold_small(fitting.take(40).cloned().collect(), self.min)
+    }
 }
 
 fn bars(groups: &[Group], total: i64, label: impl Fn(&str) -> Markup) -> Vec<ui::Bar> {
@@ -124,14 +162,18 @@ fn bars(groups: &[Group], total: i64, label: impl Fn(&str) -> Markup) -> Vec<ui:
 async fn totals(app: &App, scope: Scope<'_>) -> Result<Totals, Fail> {
     Ok(sqlx::query_as(
         "SELECT count(DISTINCT pseud) FILTER (WHERE recent) AS people,
-                count(*) FILTER (WHERE recent) AS interactions,
-                count(*) FILTER (WHERE recent AND sensitivity >= 2) AS sensitive,
-                coalesce(sum(jsonb_array_length(files)) FILTER (WHERE recent), 0)::bigint AS files,
-                count(DISTINCT (occurred_at AT TIME ZONE 'UTC')::date) FILTER (WHERE recent) AS active_days,
-                count(*) FILTER (WHERE NOT recent) AS previous
-         FROM (SELECT *, occurred_at >= now() - make_interval(days => $1) AS recent
+                coalesce(sum(n) FILTER (WHERE recent), 0)::bigint AS interactions,
+                coalesce(sum(sensitive) FILTER (WHERE recent), 0)::bigint AS sensitive,
+                coalesce(sum(files) FILTER (WHERE recent), 0)::bigint AS files,
+                count(DISTINCT day) FILTER (WHERE recent) AS active_days,
+                coalesce(sum(n) FILTER (WHERE NOT recent), 0)::bigint AS previous
+         FROM (SELECT pseud, (occurred_at AT TIME ZONE 'UTC')::date AS day,
+                      occurred_at >= now() - make_interval(days => $1) AS recent, count(*) AS n,
+                      count(*) FILTER (WHERE sensitivity >= 2) AS sensitive,
+                      sum(jsonb_array_length(files)) AS files
                FROM interactions WHERE occurred_at >= now() - make_interval(days => 2 * $1)
-               AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)) i",
+               AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
+               GROUP BY 1, 2, 3) i",
     )
     .bind(scope.days)
     .bind(scope.team)
@@ -141,25 +183,8 @@ async fn totals(app: &App, scope: Scope<'_>) -> Result<Totals, Fail> {
 }
 
 /// The charts every kind of usage page shares.
-async fn charts(app: &App, scope: Scope<'_>, total: i64) -> Result<Markup, Fail> {
-    let daily: Vec<(NaiveDate, i64)> = sqlx::query_as(
-        "SELECT d::date, count(i.id) FROM generate_series(
-                (now() AT TIME ZONE 'UTC')::date - ($1 - 1), (now() AT TIME ZONE 'UTC')::date, '1 day') d
-         LEFT JOIN interactions i ON (i.occurred_at AT TIME ZONE 'UTC')::date = d::date
-              AND ($2::int IS NULL OR i.team_id = $2) AND ($3::text IS NULL OR i.pseud = $3)
-         GROUP BY 1 ORDER BY 1",
-    )
-    .bind(scope.days)
-    .bind(scope.team)
-    .bind(scope.person)
-    .fetch_all(&app.db)
-    .await?;
-    let topics = by!(app, scope, "topic");
-    let intents = by!(app, scope, "intent");
-    let services = by!(app, scope, "service");
-    let models = by!(app, scope, "model");
-    let channels = by!(app, scope, "channel");
-    let languages = by!(app, scope, "language");
+fn charts(app: &App, u: &Usage) -> Markup {
+    let total = u.totals.interactions;
     let current = app.governance.current();
     let name_of = |id: &str| {
         html! {
@@ -167,21 +192,21 @@ async fn charts(app: &App, scope: Scope<'_>, total: i64) -> Result<Markup, Fail>
             @if crate::pipeline::is_shadow(app, id) { " " span class="tag" { "Not approved" } }
         }
     };
-    Ok(html! {
-        (ui::columns("Interactions per day", ("interaction", "interactions"), "%-d %b", &daily))
+    html! {
+        (ui::columns("Interactions per day", ("interaction", "interactions"), "%-d %b", &u.daily))
         div class="pair" {
             div {
-                (ui::ranked("Topics", "Interactions", &bars(&topics, total, |t| html! { (ui::topic(t)) })))
-                (ui::ranked("Kinds of task", "Interactions", &bars(&intents, total, |t| html! { (ui::topic(t)) })))
+                (ui::ranked("Topics", "Interactions", &bars(&u.by("topic"), total, |t| html! { (ui::topic(t)) })))
+                (ui::ranked("Kinds of task", "Interactions", &bars(&u.by("intent"), total, |t| html! { (ui::topic(t)) })))
             }
             div {
-                (ui::ranked("Services", "Interactions", &bars(&services, total, name_of)))
-                (ui::ranked("Models", "Interactions", &bars(&models, total, |m| html! { (m) })))
-                (ui::ranked("Where AI is used", "Interactions", &bars(&channels, total, |c| html! { (ui::channel(c)) })))
-                (ui::ranked("Languages", "Interactions", &bars(&languages, total, |l| html! { (ui::language(l)) })))
+                (ui::ranked("Services", "Interactions", &bars(&u.by("service"), total, name_of)))
+                (ui::ranked("Models", "Interactions", &bars(&u.by("model"), total, |m| html! { (m) })))
+                (ui::ranked("Where AI is used", "Interactions", &bars(&u.by("channel"), total, |c| html! { (ui::channel(c)) })))
+                (ui::ranked("Languages", "Interactions", &bars(&u.by("language"), total, |l| html! { (ui::language(l)) })))
             }
         }
-    })
+    }
 }
 
 fn change(t: &Totals, days: i32) -> String {
@@ -198,7 +223,8 @@ fn change(t: &Totals, days: i32) -> String {
 /// The body of the company and team pages. `None` when the group is too
 /// small to describe.
 async fn usage(app: &App, scope: Scope<'_>) -> Result<Option<Markup>, Fail> {
-    let t = totals(app, scope).await?;
+    let usage = Usage::of(app, scope).await?;
+    let t = &usage.totals;
     if t.people < scope.min {
         return Ok(None);
     }
@@ -209,7 +235,8 @@ async fn usage(app: &App, scope: Scope<'_>) -> Result<Option<Markup>, Fail> {
     .fetch_one(&app.db)
     .await?;
     let total = t.interactions;
-    let shadow: i64 = by!(app, scope, "service")
+    let shadow: i64 = usage
+        .by("service")
         .iter()
         .filter(|g| !g.name.is_empty() && crate::pipeline::is_shadow(app, &g.name))
         .map(|g| g.interactions)
@@ -224,7 +251,7 @@ async fn usage(app: &App, scope: Scope<'_>) -> Result<Option<Markup>, Fail> {
                     @else { "more than the directory lists" }
                 }
             }
-            div { dt { "Interactions" } dd { (ui::number(total)) } dd class="context" { (change(&t, scope.days)) } }
+            div { dt { "Interactions" } dd { (ui::number(total)) } dd class="context" { (change(t, scope.days)) } }
             div {
                 dt { "Through services not approved" }
                 dd { (ui::percent(shadow, total)) }
@@ -236,7 +263,7 @@ async fn usage(app: &App, scope: Scope<'_>) -> Result<Option<Markup>, Fail> {
                 dd class="context" { (ui::plural(t.sensitive, "interaction", "interactions")) }
             }
         }
-        (charts(app, scope, total).await?)
+        (charts(app, &usage))
     }))
 }
 
@@ -248,7 +275,8 @@ pub async fn of_person(app: &App, pseud: &str, days: i32) -> Result<Markup, Fail
         days,
         min: 1,
     };
-    let t = totals(app, scope).await?;
+    let usage = Usage::of(app, scope).await?;
+    let t = &usage.totals;
     if t.interactions == 0 {
         return Ok(ui::empty(
             "Nothing recorded in this period",
@@ -257,7 +285,7 @@ pub async fn of_person(app: &App, pseud: &str, days: i32) -> Result<Markup, Fail
     }
     Ok(html! {
         dl class="facts" {
-            div { dt { "Interactions" } dd { (ui::number(t.interactions)) } dd class="context" { (change(&t, days)) } }
+            div { dt { "Interactions" } dd { (ui::number(t.interactions)) } dd class="context" { (change(t, days)) } }
             div { dt { "Days active" } dd { (ui::number(t.active_days)) } dd class="context" { "of " (days) } }
             div { dt { "Files shared" } dd { (ui::number(t.files)) } }
             div {
@@ -266,7 +294,7 @@ pub async fn of_person(app: &App, pseud: &str, days: i32) -> Result<Markup, Fail
                 dd class="context" { (ui::plural(t.sensitive, "interaction", "interactions")) }
             }
         }
-        (charts(app, scope, t.interactions).await?)
+        (charts(app, &usage))
     })
 }
 

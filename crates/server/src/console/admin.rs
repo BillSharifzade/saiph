@@ -22,7 +22,7 @@ use saiph_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{FromRow, types::Json};
+use sqlx::{FromRow, PgConnection, types::Json};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -421,6 +421,23 @@ pub async fn import_people(State(app): State<Arc<App>>, s: Session, Form(f): For
     )
     .execute(&mut *tx)
     .await?;
+    // The same rule as for new accounts: `CORP\a.karimov` belongs to
+    // a.karimov@…, if exactly one person fits.
+    let fitting: Vec<(Uuid, String, Uuid, String, Option<i32>)> = sqlx::query_as(
+        "SELECT DISTINCT ON (s.id) s.id, s.pseud, p.id, p.pseud, p.team_id
+         FROM people s
+         JOIN accounts a ON a.person_id = s.id
+         JOIN people p ON split_part(lower(p.email), '@', 1) = lower(regexp_replace(a.os_user, '^.*\\\\', ''))
+         WHERE s.email IS NULL AND NOT EXISTS (
+             SELECT FROM people q
+             WHERE q.id <> p.id AND split_part(lower(q.email), '@', 1) = split_part(lower(p.email), '@', 1))",
+    )
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, old, person, pseud, team) in &fitting {
+        adopt(&mut tx, (*id, old), (*person, pseud, *team)).await?;
+    }
+    let matched = fitting.len() as i64;
     audit::record(
         &mut tx,
         &app.keys,
@@ -429,7 +446,7 @@ pub async fn import_people(State(app): State<Arc<App>>, s: Session, Form(f): For
             action: "people.import",
             target: "directory",
             reason: None,
-            detail: json!({ "people": done }),
+            detail: json!({ "people": done, "accounts_matched": matched }),
         },
     )
     .await?;
@@ -441,6 +458,7 @@ pub async fn import_people(State(app): State<Arc<App>>, s: Session, Form(f): For
         "Names, but no usage.",
         html! {
             p { (ui::plural(done, "person", "people")) " added or updated." }
+            @if matched > 0 { p { (ui::plural(matched, "account", "accounts")) " on devices matched." } }
             @if !skipped.is_empty() {
                 p { "Skipped without an email address: line " (skipped.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")) "." }
             }
@@ -456,7 +474,36 @@ pub struct Match {
     email: String,
 }
 
-/// Moves an account, and what it already did, from its stand-in to a person.
+/// Gives a person the account of a stand-in, and what it already did.
+async fn adopt(
+    tx: &mut PgConnection,
+    (stand_in, old): (Uuid, &str),
+    (person, pseud, team): (Uuid, &str, Option<i32>),
+) -> sqlx::Result<()> {
+    sqlx::query("UPDATE interactions SET pseud = $1, team_id = $2 WHERE pseud = $3")
+        .bind(pseud)
+        .bind(team)
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE alerts SET pseud = $1 WHERE pseud = $2")
+        .bind(pseud)
+        .bind(old)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE accounts SET person_id = $1 WHERE person_id = $2")
+        .bind(person)
+        .bind(stand_in)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM people WHERE id = $1")
+        .bind(stand_in)
+        .execute(&mut *tx)
+        .await?;
+    Ok(())
+}
+
+/// Matches an account by hand where the names do not fit.
 pub async fn match_account(State(app): State<Arc<App>>, s: Session, Form(f): Form<Match>) -> Done {
     s.need(Area::People)?;
     let email = f.email.trim().to_lowercase();
@@ -480,26 +527,7 @@ pub async fn match_account(State(app): State<Arc<App>>, s: Session, Form(f): For
     .fetch_optional(&mut *tx)
     .await?;
     let (old_id, old_pseud) = stand_in.ok_or(Fail::NotFound)?;
-    sqlx::query("UPDATE interactions SET pseud = $1, team_id = $2 WHERE pseud = $3")
-        .bind(&pseud)
-        .bind(team)
-        .bind(&old_pseud)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE alerts SET pseud = $1 WHERE pseud = $2")
-        .bind(&pseud)
-        .bind(&old_pseud)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("UPDATE accounts SET person_id = $1 WHERE person_id = $2")
-        .bind(person)
-        .bind(old_id)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("DELETE FROM people WHERE id = $1")
-        .bind(old_id)
-        .execute(&mut *tx)
-        .await?;
+    adopt(&mut tx, (old_id, &old_pseud), (person, &pseud, team)).await?;
     audit::record(
         &mut tx,
         &app.keys,

@@ -251,7 +251,21 @@ async fn threads(
     limit: usize,
 ) -> Result<Vec<Thread>, Fail> {
     Ok(sqlx::query_as(
-        "SELECT i.pseud, i.service, max(t.name) AS team, count(*) AS turns, max(i.occurred_at) AS last_at,
+        // Finding the newest threads comes first and is cheap. Only those few
+        // are then described.
+        "WITH k AS (
+             SELECT i.conversation_id, CASE WHEN i.conversation_id IS NULL THEN i.id END AS lone,
+                    i.pseud, i.service, max(i.occurred_at) AS last_at
+             FROM interactions i
+             WHERE i.occurred_at >= now() - make_interval(days => $1)
+               AND ($2 = '' OR i.service = $2) AND ($3::int IS NULL OR i.team_id = $3)
+               AND ($6 = '' OR i.pseud = $6)
+             GROUP BY 1, 2, 3, 4
+             HAVING ($4 = '' OR bool_or(i.topic = $4)) AND max(i.sensitivity) >= $5
+                AND ($7::uuid[] IS NULL OR bool_or(i.id = ANY($7)))
+                AND ($8::timestamptz IS NULL OR max(i.occurred_at) < $8)
+             ORDER BY last_at DESC LIMIT $9)
+         SELECT k.pseud, k.service, max(t.name) AS team, count(*) AS turns, k.last_at,
                 max(i.sensitivity) AS sensitivity,
                 mode() WITHIN GROUP (ORDER BY i.topic) AS topic,
                 (SELECT coalesce(array_agg(DISTINCT c), '{}') FROM unnest(string_to_array(
@@ -261,15 +275,13 @@ async fn threads(
                 (array_agg(i.id ORDER BY i.content_ref IS NULL, i.occurred_at))[1] AS first,
                 (array_agg(i.content_ref ORDER BY i.content_ref IS NULL, i.occurred_at))[1] AS first_ref,
                 (array_agg(i.id ORDER BY i.occurred_at DESC) FILTER (WHERE i.id = ANY($7)))[1] AS hit
-         FROM interactions i LEFT JOIN teams t ON t.id = i.team_id
-         WHERE i.occurred_at >= now() - make_interval(days => $1)
-           AND ($2 = '' OR i.service = $2) AND ($3::int IS NULL OR i.team_id = $3)
-           AND ($6 = '' OR i.pseud = $6)
-         GROUP BY coalesce(i.conversation_id, i.id::text), i.pseud, i.service
-         HAVING ($4 = '' OR bool_or(i.topic = $4)) AND max(i.sensitivity) >= $5
-            AND ($7::uuid[] IS NULL OR bool_or(i.id = ANY($7)))
-            AND ($8::timestamptz IS NULL OR max(i.occurred_at) < $8)
-         ORDER BY last_at DESC LIMIT $9",
+         FROM k JOIN interactions i ON (i.conversation_id = k.conversation_id OR i.id = k.lone)
+              AND i.pseud = k.pseud AND i.service = k.service
+              AND i.occurred_at >= now() - make_interval(days => $1)
+              AND ($3::int IS NULL OR i.team_id = $3)
+         LEFT JOIN teams t ON t.id = i.team_id
+         GROUP BY k.conversation_id, k.lone, k.pseud, k.service, k.last_at
+         ORDER BY k.last_at DESC",
     )
     .bind(f.days())
     .bind(f.service.trim())

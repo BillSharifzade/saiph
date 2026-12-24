@@ -1118,6 +1118,54 @@ async fn messages_also_go_out_by_email() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn importing_people_matches_accounts_seen_before() -> Result<()> {
+    let w = World::start(true).await?;
+    let client = w.client(&w.interception_root);
+    answer(&w, &["Fine."]);
+    send(
+        &client,
+        MESSAGES,
+        ask(json!([{"role":"user","content":"hello"}])),
+    )
+    .await?;
+    w.stored(1).await?;
+    let me: String = sqlx::query_scalar("SELECT os_user FROM accounts")
+        .fetch_one(&w.db)
+        .await?;
+    // As a Windows computer in a domain reports it.
+    sqlx::query("UPDATE accounts SET os_user = 'CORP\\' || os_user")
+        .execute(&w.db)
+        .await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let people =
+        format!("{me}@corp.example,Amir Karimov,Finance\nother@corp.example,Someone Else,");
+    let (_, page) = admin.post("/people/import", &[("csv", &people)]).await?;
+    assert!(
+        page.contains("2 people") && page.contains("1 account on devices matched"),
+        "{page}"
+    );
+    let found: (String, String) = sqlx::query_as(
+        "SELECT p.full_name, t.name FROM interactions i
+         JOIN people p ON p.pseud = i.pseud JOIN teams t ON t.id = i.team_id",
+    )
+    .fetch_one(&w.db)
+    .await?;
+    assert_eq!(found, ("Amir Karimov".into(), "Finance".into()));
+    // Two people who fit are a guess, so nobody is matched.
+    sqlx::query("UPDATE people SET email = NULL WHERE email LIKE $1 || '@%'")
+        .bind(&me)
+        .execute(&w.db)
+        .await?;
+    let people = format!("{me}@corp.example,One,\n{me}@sub.corp.example,Two,");
+    let (_, page) = admin.post("/people/import", &[("csv", &people)]).await?;
+    assert!(
+        page.contains("2 people") && !page.contains("on devices"),
+        "{page}"
+    );
+    Ok(())
+}
+
 /// Receives webhooks and remembers their text.
 struct Hook {
     url: String,
