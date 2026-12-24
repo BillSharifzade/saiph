@@ -1,0 +1,14 @@
+{
+  "host": "geminiweb-pa.clients6.google.com",
+  "method": "POST",
+  "path": "/v1/processSession",
+  "service": "gemini",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "prompt": "Name one river in Italy.",
+    "response": "The **Po River**.",
+    "conversation_id": "c_aeb7de09f7b872e6",
+    "truncated": false
+  }
+}

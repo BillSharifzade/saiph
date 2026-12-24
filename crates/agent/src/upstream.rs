@@ -24,6 +24,11 @@ use std::{
 };
 use tokio::net::TcpStream;
 
+/// Google answers with 26 KB of headers and cookies grow as long, while the
+/// libraries stop at 16 KB. This is what Chrome accepts.
+pub const MAX_HEADERS: u32 = 256 * 1024;
+pub const MAX_HEADER_COUNT: usize = 1000;
+
 pub type ProxyBody = BoxBody<Bytes, hyper::Error>;
 type HttpClient = Client<HttpsConnector<HttpConnector<Resolver>>, ProxyBody>;
 
@@ -74,6 +79,8 @@ impl Upstream {
             Client::builder(TokioExecutor::new())
                 .pool_timer(TokioTimer::new())
                 .pool_idle_timeout(Duration::from_secs(60))
+                .http1_max_headers(MAX_HEADER_COUNT)
+                .http2_max_header_list_size(MAX_HEADERS)
                 .build(https)
         };
         Ok(Self {
@@ -91,6 +98,27 @@ impl Upstream {
         stream.set_nodelay(true)?;
         Ok(stream)
     }
+}
+
+/// Whether the service answered but not in a way this agent understands. Not
+/// so when it is merely unreachable or somebody hung up.
+pub fn misunderstood(error: &hyper_util::client::legacy::Error) -> bool {
+    let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(e) = cause {
+        if let Some(e) = e.downcast_ref::<hyper::Error>()
+            && (e.is_user() || e.is_canceled() || e.is_closed() || e.is_incomplete_message())
+        {
+            return false;
+        }
+        // A certificate that only the client's own store knows, for example.
+        if let Some(io) = e.downcast_ref::<io::Error>()
+            && io.get_ref().is_some_and(|e| e.is::<rustls::Error>())
+        {
+            return true;
+        }
+        cause = e.source();
+    }
+    !error.is_connect()
 }
 
 #[derive(Clone)]

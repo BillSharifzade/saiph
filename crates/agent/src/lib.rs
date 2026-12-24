@@ -3,8 +3,10 @@
 pub mod attribution;
 pub mod buffer;
 pub mod capture;
+pub mod channel;
 pub mod config;
 pub mod control;
+pub mod extension;
 pub mod gateway;
 pub mod hello;
 pub mod identity;

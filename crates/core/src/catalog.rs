@@ -132,8 +132,23 @@ pub struct Service {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ParserSpec {
+    /// Only for services that talk over a WebChannel. The requests and answers
+    /// below are then objects with the names given here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel: Option<ChannelSpec>,
     pub request: RequestSpec,
     pub response: ResponseSpec,
+}
+
+/// See [`crate::webchannel`]. Names stand for protobuf fields, which are given
+/// as numbers from the outside in, such as `2.9.1`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChannelSpec {
+    /// Query parameter that ties the requests of one question together.
+    pub session: String,
+    pub sent: BTreeMap<String, String>,
+    /// Each message holds the whole answer so far.
+    pub received: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -231,6 +246,42 @@ impl Catalog {
         self.services.iter().find(|s| s.id == id)
     }
 
+    /// Takes over what a newer catalog knows about its services, and returns
+    /// the names of those that changed. Whether a service is approved or
+    /// recorded was decided here, and stays. So do services added here.
+    pub fn update_from(&mut self, newer: &Self) -> Vec<String> {
+        let mut changed = Vec::new();
+        for (name, parser) in &newer.parsers {
+            let old = self.parsers.insert(name.clone(), parser.clone());
+            if old.as_ref() == Some(parser) {
+                continue;
+            }
+            let uses = |s: &&Service| s.matchers.iter().any(|m| m.parser == *name);
+            changed.extend(newer.services.iter().filter(uses).map(|s| s.name.clone()));
+        }
+        // Ahead of services added by hand, which only guess at the format.
+        let mut own = std::mem::take(&mut self.services);
+        for service in &newer.services {
+            let mut service = service.clone();
+            let old = own.iter().position(|s| s.id == service.id);
+            let old = old.map(|i| own.remove(i));
+            if let Some(old) = &old {
+                service.sanctioned = old.sanctioned;
+                if old.status == Status::Disabled {
+                    service.status = Status::Disabled;
+                }
+            }
+            if old.as_ref() != Some(&service) {
+                changed.push(service.name.clone());
+            }
+            self.services.push(service);
+        }
+        self.services.extend(own);
+        changed.sort();
+        changed.dedup();
+        changed
+    }
+
     pub fn validate(&self) -> Result<()> {
         let mut ids = BTreeSet::new();
         for service in &self.services {
@@ -260,6 +311,12 @@ impl Catalog {
             }
         }
         for (name, parser) in &self.parsers {
+            let fields = parser.channel.iter();
+            for path in fields.flat_map(|c| c.sent.values().chain(c.received.values())) {
+                if !path.split('.').all(|n| n.parse::<u32>().is_ok()) {
+                    bail!("parser `{name}`: `{path}` is not a field, such as 2.9.1");
+                }
+            }
             for re in [
                 &parser.request.conversation_in_path,
                 &parser.request.model_in_path,
@@ -517,6 +574,34 @@ fn jwt_claim(header: &str, path: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_keeps_what_was_decided_here() {
+        let mut ours = Catalog::builtin();
+        assert!(ours.update_from(&Catalog::builtin()).is_empty());
+        ours.services.retain(|s| s.id != "gemini");
+        ours.parsers.remove("gemini-channel");
+        ours.parsers.get_mut("claude-web").unwrap().request.prompt = vec!["old".into()];
+        for service in &mut ours.services {
+            service.sanctioned = service.id == "claude";
+            if service.id == "grok" {
+                service.status = Status::Disabled;
+                service.matchers.clear();
+            }
+        }
+        ours.add_from_url("https://chat.example-ai.com").unwrap();
+        let changed = ours.update_from(&Catalog::builtin());
+        assert_eq!(changed, ["Claude", "Gemini", "Grok"]);
+        ours.validate().unwrap();
+        assert!(ours.service("claude").unwrap().sanctioned);
+        let grok = ours.service("grok").unwrap();
+        assert_eq!(
+            (grok.status, grok.matchers.is_empty()),
+            (Status::Disabled, false)
+        );
+        assert_eq!(ours.services.last().unwrap().name, "example-ai.com");
+        assert!(ours.update_from(&Catalog::builtin()).is_empty());
+    }
 
     #[test]
     fn builtin_catalog_is_valid_and_routes_the_major_services() {

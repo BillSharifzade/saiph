@@ -11,7 +11,7 @@ use axum::{
     response::Redirect,
 };
 use maud::html;
-use saiph_core::catalog::Status;
+use saiph_core::catalog::{Catalog, Status};
 use serde::Deserialize;
 use sqlx::FromRow;
 use std::{collections::HashMap, sync::Arc};
@@ -52,6 +52,10 @@ pub async fn list(State(app): State<Arc<App>>, s: Session, Query(q): Query<ListQ
     .collect();
     let drifting = |u: &Use| u.chats_today >= 5 && u.unread_today * 5 >= u.chats_today;
     let services = &current.policy.catalog.services;
+    let updates = match manage {
+        true => (current.policy.catalog.clone()).update_from(&Catalog::builtin()),
+        false => vec![],
+    };
     Ok(ui::page(
         &s,
         "/services",
@@ -67,6 +71,15 @@ pub async fn list(State(app): State<Arc<App>>, s: Session, Query(q): Query<ListQ
                 p class="warning" role="alert" {
                     strong { (service.name) " changed its format. " }
                     "At least a fifth of today's conversations could not be read. Update its parser and add a sample to the corpus."
+                }
+            }
+            @if !updates.is_empty() {
+                form method="post" action="/services/update" class="notice stack" {
+                    p {
+                        strong { "This version of Saiph knows more about " (updates.join(", ")) ". " }
+                        "Until you update the list, conversations there may be missed. Your approvals and the services you added stay as they are."
+                    }
+                    button class="primary" { "Update the list" }
                 }
             }
             @if manage {
@@ -127,6 +140,18 @@ pub async fn add(State(app): State<Arc<App>>, s: Session, Form(f): Form<Link>) -
     app.governance
         .publish(&app.db, &s.email, &note, |d| {
             d.catalog.add_from_url(&f.link).map(|_| ())
+        })
+        .await
+        .map_err(invalid)?;
+    Ok(Redirect::to("/services?done=service"))
+}
+
+pub async fn update(State(app): State<Arc<App>>, s: Session) -> Done {
+    s.need(Area::ManageServices)?;
+    app.governance
+        .publish(&app.db, &s.email, "Updated the list of services", |d| {
+            d.catalog.update_from(&Catalog::builtin());
+            Ok(())
         })
         .await
         .map_err(invalid)?;

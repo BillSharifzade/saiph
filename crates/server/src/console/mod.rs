@@ -151,6 +151,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/reports/test", post(reports::test))
         .route("/reports/usage.csv", get(reports::usage_csv))
         .route("/services", get(services::list).post(services::add))
+        .route("/services/update", post(services::update))
         .route("/services/{id}", post(services::change))
         .route("/devices", get(admin::devices).post(admin::add_devices))
         .route("/devices/package", post(admin::package))

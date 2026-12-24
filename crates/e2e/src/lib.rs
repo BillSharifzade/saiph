@@ -164,12 +164,13 @@ pub struct World {
     pub dir: TempDir,
 }
 
-pub const HOSTS: [&str; 7] = [
+pub const HOSTS: [&str; 8] = [
     "api.anthropic.com",
     "chatgpt.com",
     "claude.ai",
     "copilot.microsoft.com",
     "files.oaiusercontent.com",
+    "geminiweb-pa.clients6.google.com",
     "intranet.example",
     "api.openai.com",
 ];
@@ -543,7 +544,9 @@ async fn internet(
                     let (received, answers) = (received.clone(), answers.clone());
                     async move { Ok::<_, Infallible>(serve(r, received, answers).await) }
                 });
-                let _ = auto::Builder::new(TokioExecutor::new())
+                let mut server = auto::Builder::new(TokioExecutor::new());
+                server.http2().max_header_list_size(1 << 20);
+                let _ = server
                     .serve_connection_with_upgrades(TokioIo::new(stream), service)
                     .await;
             });
@@ -580,6 +583,25 @@ async fn serve(
             .header("sec-websocket-accept", accept)
             .body(empty())
             .unwrap();
+    }
+    // A guard against bots, which lets a client in on its second visit.
+    if request.uri().path() == "/guarded" {
+        let mut seen = received.0.lock().unwrap();
+        let again = seen.iter().any(|r| r.1 == "/guarded");
+        seen.push((host, "/guarded".into(), Bytes::new()));
+        let guard = Response::builder().header("cf-mitigated", "challenge");
+        return match again {
+            true => Response::new(empty()),
+            false => guard.status(403).body(empty()).unwrap(),
+        };
+    }
+    if let Some(count) = request.uri().path().strip_prefix("/long-headers/") {
+        let mut response = Response::new(empty());
+        for _ in 0..count.parse().unwrap() {
+            let value = "x".repeat(8 << 10).parse().unwrap();
+            response.headers_mut().append("set-cookie", value);
+        }
+        return response;
     }
     if request.headers().contains_key("upgrade") {
         let upgrade = hyper::upgrade::on(&mut request);

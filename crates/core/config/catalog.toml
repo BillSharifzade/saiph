@@ -87,6 +87,12 @@ paths = ['/BardFrontendService/StreamGenerate$', '\.BardFrontendService/StreamGe
 parser = "gemini-web"
 
 [[services.matchers]]
+hosts = ["geminiweb-pa.clients6.google.com"]
+methods = ["POST", "GET"]
+paths = ['^/v1/processSession$']
+parser = "gemini-channel"
+
+[[services.matchers]]
 hosts = ["generativelanguage.googleapis.com"]
 paths = [':(streamGenerateContent|generateContent)$']
 parser = "gemini-api"
@@ -291,6 +297,16 @@ done = ["[DONE]", "type=message_stream_complete"]
 format = "gemini_web"
 [parsers.gemini-web.response]
 format = "gemini_web"
+
+# What gemini.google.com used in December 2026, at least when not signed in.
+[parsers.gemini-channel]
+channel = { session = "SID", sent = { prompt = "2.9.1" }, received = { text = "2.7.1.4.4.5.2.1", conversation = "2.7.1.4.4.2.1", done = "2.7.1.1" } }
+[parsers.gemini-channel.request]
+prompt = ["prompt"]
+[parsers.gemini-channel.response]
+deltas = [{ text = "text" }]
+done = ["done=1"]
+conversation = ["conversation"]
 
 [parsers.gemini-api.request]
 model_in_path = '/models/([^:/]+):'

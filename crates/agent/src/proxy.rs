@@ -2,13 +2,16 @@
 
 use crate::{
     attribution,
-    capture::{Head, Recorder},
+    capture::{Head, Pending, Recorder},
+    channel::{Channels, Describe, Line, Tap},
+    extension::{self, Extension, Report, Seen, Sockets, What},
     hello::{self, Rewind},
-    state::{Active, State},
-    upstream::{ProxyBody, Upstream},
-    ws,
+    state::{Active, EVERYONE, State},
+    upstream::{MAX_HEADER_COUNT, MAX_HEADERS, ProxyBody, Upstream, misunderstood},
+    ws::{self, Turns},
 };
-use http_body_util::{BodyExt, Empty, Full};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, Full, Limited};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode, Uri, Version,
     body::Incoming,
@@ -21,7 +24,14 @@ use hyper_util::{
     server::conn::auto,
 };
 use saiph_core::catalog::WEBSOCKET;
-use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    pin::pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
     net::{TcpListener, TcpStream},
@@ -36,6 +46,17 @@ pub struct Proxy {
     pub state: Arc<State>,
     pub recorder: Recorder,
     pub upstream: Upstream,
+    pub extension: Extension,
+    seen: Seen,
+    sockets: Arc<Sockets>,
+    channels: Arc<Channels>,
+}
+
+/// Where the requests of one intercepted connection come from.
+struct From {
+    host: String,
+    client: u64,
+    os_user: String,
 }
 
 fn plain(status: StatusCode, text: &str) -> Response<ProxyBody> {
@@ -63,6 +84,23 @@ async fn accept(listener: &TcpListener) -> (TcpStream, SocketAddr) {
 }
 
 impl Proxy {
+    pub fn new(
+        state: Arc<State>,
+        recorder: Recorder,
+        upstream: Upstream,
+        extension: Extension,
+    ) -> Self {
+        Self {
+            state,
+            recorder,
+            upstream,
+            extension,
+            seen: Seen::default(),
+            sockets: Arc::default(),
+            channels: Arc::default(),
+        }
+    }
+
     /// Serves clients that were told about the proxy, by PAC or environment.
     pub async fn serve_explicit(self: Arc<Self>, listener: TcpListener) {
         loop {
@@ -93,14 +131,22 @@ impl Proxy {
                     StatusCode::NOT_IMPLEMENTED,
                     "this proxy only handles https; use the PAC file\n",
                 ),
-                "/proxy.pac" => {
-                    let mut response = plain(StatusCode::OK, &self.pac(&request));
-                    response.headers_mut().insert(
-                        header::CONTENT_TYPE,
-                        header::HeaderValue::from_static("application/x-ns-proxy-autoconfig"),
-                    );
-                    response
+                "/proxy.pac" => file("application/x-ns-proxy-autoconfig", self.pac(&request)),
+                extension::UPDATES => {
+                    let active = self.state.active.load_full();
+                    file("text/xml", self.extension.updates(active.as_deref()))
                 }
+                extension::PACKAGE => {
+                    let active = self.state.active.load_full();
+                    match self.extension.package(active.as_deref()) {
+                        Ok(package) => file("application/x-chrome-extension", package),
+                        Err(e) => {
+                            tracing::error!("packing the browser extension: {e:#}");
+                            plain(StatusCode::INTERNAL_SERVER_ERROR, "no package\n")
+                        }
+                    }
+                }
+                extension::REPORTS => self.report(request, peer).await,
                 "/healthz" => plain(StatusCode::OK, "ok\n"),
                 _ => plain(StatusCode::NOT_FOUND, "not found\n"),
             };
@@ -131,6 +177,88 @@ impl Proxy {
             });
         }
         Response::new(Empty::new().map_err(|e: Infallible| match e {}).boxed())
+    }
+
+    /// Takes what the browser extension saw in a page.
+    async fn report(&self, request: Request<Incoming>, peer: SocketAddr) -> Response<ProxyBody> {
+        let origin = request.headers().get(header::ORIGIN);
+        if !origin.is_some_and(|o| self.extension.is_origin(o.as_bytes())) {
+            return plain(StatusCode::FORBIDDEN, "not for you\n");
+        }
+        let browser = request.headers().get(header::USER_AGENT).cloned();
+        let Some(active) = self.state.active.load_full() else {
+            return plain(StatusCode::OK, "nothing is recorded\n");
+        };
+        // Two bodies, a third longer in this form, and what describes them.
+        let most = active.policy.settings.max_body_bytes.saturating_mul(3) + (1 << 20);
+        let Ok(body) = Limited::new(request.into_body(), most).collect().await else {
+            return plain(StatusCode::PAYLOAD_TOO_LARGE, "too long\n");
+        };
+        let Ok(report) = serde_json::from_slice::<Report>(&body.to_bytes()) else {
+            return plain(StatusCode::BAD_REQUEST, "not a report\n");
+        };
+        let Some(host) = report.url.host_str().map(str::to_owned) else {
+            return plain(StatusCode::BAD_REQUEST, "not a report\n");
+        };
+        let mut headers = HeaderMap::new();
+        if let What::Exchange(e) = &report.what {
+            for (name, value) in &e.headers {
+                if let (Ok(name), Ok(value)) = (name.parse::<HeaderName>(), value.parse()) {
+                    headers.insert(name, value);
+                }
+            }
+        }
+        if let Some(browser) = browser {
+            headers.insert(header::USER_AGENT, browser);
+        }
+        let target = match report.url.query() {
+            Some(query) => format!("{}?{query}", report.url.path()),
+            None => report.url.path().to_owned(),
+        };
+        let user = attribution::os_user(peer).await;
+        let method = extension::method(&report.what);
+        let head = self.head(method, &headers, &host, &target, user.clone());
+        let ago = report.ago();
+        let known = || self.seen.take(&user, &host, report.url.path(), ago);
+        match report.what {
+            What::Exchange(e) => {
+                let Some(head) = head.filter(|_| !known()) else {
+                    return plain(StatusCode::OK, "known\n");
+                };
+                if let Some(mut line) = self.line(&head, &target) {
+                    line.sent(&e.request, true);
+                    line.received(&e.response);
+                } else {
+                    extension::record(&self.recorder, head, ago, &e);
+                }
+            }
+            What::Messages(m) => {
+                self.sockets.report(m, || {
+                    let head = head.filter(|_| !known())?;
+                    Some(Turns::new(self.recorder.clone(), self.describe(head)))
+                });
+            }
+        }
+        plain(StatusCode::OK, "thank you\n")
+    }
+
+    /// Describes the turns of a longer conversation. Capture may be switched
+    /// off, or the policy changed, while it goes on.
+    fn describe(&self, head: Head) -> Describe {
+        let state = self.state.clone();
+        Box::new(move || {
+            let active = state.intercepting(&head.host)?;
+            Some(message_head(Head {
+                active,
+                ..head.clone()
+            }))
+        })
+    }
+
+    fn line(&self, head: &Head, target: &str) -> Option<Line> {
+        let (_, query) = target.split_once('?')?;
+        let describe = self.describe(head.clone());
+        Line::new(&self.channels, &self.recorder, head, query, describe)
     }
 
     /// `DIRECT` as the last resort keeps browsers working if the agent stops.
@@ -254,24 +382,59 @@ impl Proxy {
         self.state.pins.accepted(&host, client);
 
         let os_user = attribution::os_user(peer).await;
+        let from = Arc::new(From {
+            host,
+            client,
+            os_user,
+        });
+        let (state, here) = (self.state.clone(), from.clone());
         let service = service_fn(move |request| {
-            let (proxy, host, os_user) = (self.clone(), host.clone(), os_user.clone());
-            async move { Ok::<_, Infallible>(proxy.forward(request, host, os_user).await) }
+            let (proxy, from) = (self.clone(), from.clone());
+            async move { Ok::<_, Infallible>(proxy.forward(request, &from).await) }
         });
         let mut server = auto::Builder::new(TokioExecutor::new());
-        server.http1().timer(TokioTimer::new());
-        server.http2().timer(TokioTimer::new());
-        let _ = server
-            .serve_connection_with_upgrades(TokioIo::new(tls), service)
-            .await;
+        server
+            .http1()
+            .timer(TokioTimer::new())
+            .max_headers(MAX_HEADER_COUNT);
+        server
+            .http2()
+            .timer(TokioTimer::new())
+            .max_header_list_size(MAX_HEADERS);
+        let mut connection =
+            pin!(server.serve_connection_with_upgrades(TokioIo::new(tls), service));
+        tokio::select! {
+            _ = connection.as_mut() => return,
+            // Browsers keep spare connections, so every one of them has to go.
+            () = state.pins.opened(&here.host, client) => connection.as_mut().graceful_shutdown(),
+        }
+        let _ = connection.await;
+    }
+
+    /// Asks the client to repeat a request on a new connection, which then
+    /// goes to the service itself. Browsers do so without telling the user.
+    async fn repeat(http1: bool) -> Response<ProxyBody> {
+        // The news that the old connections are closing has to arrive first, or
+        // the repeated request would come back on one of them.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut again = plain(
+            StatusCode::MISDIRECTED_REQUEST,
+            "please repeat this request\n",
+        );
+        if http1 {
+            let close = header::HeaderValue::from_static("close");
+            again.headers_mut().insert(header::CONNECTION, close);
+        }
+        again
     }
 
     async fn forward(
         self: Arc<Self>,
         mut request: Request<Incoming>,
-        host: String,
-        os_user: String,
+        from: &From,
     ) -> Response<ProxyBody> {
+        let host = from.host.as_str();
+        let http1 = request.version() != Version::HTTP_2;
         let target = request.uri().path_and_query();
         let target = target.map_or("/", |p| p.as_str()).to_owned();
         let Ok(uri) = format!("https://{host}{target}").parse::<Uri>() else {
@@ -283,23 +446,46 @@ impl Proxy {
         request.headers_mut().remove(header::HOST);
 
         if request.headers().contains_key(header::UPGRADE) {
-            return self.upgrade(request, host, target, os_user).await;
+            return self.upgrade(request, target, from).await;
         }
         strip_hop_by_hop(request.headers_mut());
 
-        let mut pending = self
-            .head(
-                request.method().as_str(),
-                request.headers(),
-                &host,
-                &target,
-                os_user,
-            )
-            .map(|head| self.recorder.follow(head));
+        let started = Instant::now();
+        let head = self.head(
+            request.method().as_str(),
+            request.headers(),
+            host,
+            &target,
+            from.os_user.clone(),
+        );
+        let mut line = head.as_ref().and_then(|h| self.line(h, &target));
+        let mut pending = head
+            .filter(|h| h.is_whole_exchange())
+            .map(|h| self.recorder.follow(h));
+        if line.is_some() {
+            // Its answer is read piece by piece, which plain text allows.
+            request.headers_mut().remove(header::ACCEPT_ENCODING);
+        }
+        let path = target.split('?').next().unwrap_or_default();
+        if pending.is_some() || line.is_some() {
+            self.seen.add(&from.os_user, host, path);
+        }
+        let asks = line.is_some() && request.method() == Method::POST;
+        let question = line.take_if(|_| asks);
+        // The client will ask again, and then it will count.
+        let forget = |pending: Option<Pending>| {
+            if let Some(p) = pending {
+                p.forget();
+                self.seen.take(&from.os_user, host, path, started.elapsed());
+            }
+        };
         let (parts, body) = request.into_parts();
-        let body = match &pending {
-            Some(p) => p.request_body(body).boxed(),
-            None => body.boxed(),
+        let body = match (&pending, question) {
+            (Some(p), _) => p.request_body(body).boxed(),
+            (None, Some(mut line)) => {
+                Tap::new(body, move |piece, ended| line.sent(piece, ended)).boxed()
+            }
+            (None, None) => body.boxed(),
         };
         let mut response = match self
             .upstream
@@ -309,13 +495,29 @@ impl Proxy {
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::debug!(host, "upstream: {e}");
+                tracing::warn!(host, "the service could not be reached: {e:?}");
+                if misunderstood(&e) && self.state.pins.refused(host, EVERYONE) {
+                    tracing::warn!(host, "passing it through from now on");
+                }
+                if self.state.pins.pass(host, EVERYONE) {
+                    forget(pending);
+                    return Self::repeat(http1).await;
+                }
                 return plain(
                     StatusCode::BAD_GATEWAY,
                     "the service could not be reached\n",
                 );
             }
         };
+        if is_bot_check(response.headers()) {
+            // The person would be asked to prove they are human, and fail,
+            // because of the agent. The agent gives way instead.
+            tracing::warn!(host, "the service refuses the agent; passing it through");
+            self.state.pins.open(host, from.client);
+            forget(pending);
+            return Self::repeat(http1).await;
+        }
+        self.state.pins.accepted(host, EVERYONE);
         strip_hop_by_hop(response.headers_mut());
         if let Some(p) = &mut pending {
             p.status = response.status().as_u16();
@@ -324,9 +526,10 @@ impl Proxy {
         }
         let (mut parts, body) = response.into_parts();
         parts.version = Version::HTTP_11;
-        let body = match pending {
-            Some(p) => p.response_body(body).boxed(),
-            None => body.boxed(),
+        let body = match (pending, line) {
+            (Some(p), _) => p.response_body(body).boxed(),
+            (None, Some(mut line)) => Tap::new(body, move |piece, _| line.received(piece)).boxed(),
+            (None, None) => body.boxed(),
         };
         Response::from_parts(parts, body)
     }
@@ -377,10 +580,10 @@ impl Proxy {
     async fn upgrade(
         self: Arc<Self>,
         mut request: Request<Incoming>,
-        host: String,
         target: String,
-        os_user: String,
+        from: &From,
     ) -> Response<ProxyBody> {
+        let (host, os_user) = (from.host.clone(), from.os_user.clone());
         let client: OnUpgrade = hyper::upgrade::on(&mut request);
         let headers = request.headers().clone();
         let head = {
@@ -388,13 +591,10 @@ impl Proxy {
             move || {
                 proxy
                     .head(WEBSOCKET, &headers, &host, &target, os_user.clone())
-                    .map(|head| Head {
-                        request_type: "application/json".into(),
-                        request_encoding: String::new(),
-                        ..head
-                    })
+                    .map(message_head)
             }
         };
+        let path = request.uri().path().to_owned();
         let is_websocket = request
             .headers()
             .get(header::UPGRADE)
@@ -416,7 +616,14 @@ impl Proxy {
                 );
             }
         };
+        if is_bot_check(response.headers()) {
+            tracing::warn!(host, "the service refuses the agent; passing it through");
+            self.state.pins.open(&host, from.client);
+        }
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+            if read {
+                self.seen.add(&from.os_user, &from.host, &path);
+            }
             let server = hyper::upgrade::on(&mut response);
             let recorder = self.recorder.clone();
             tokio::spawn(async move {
@@ -435,6 +642,30 @@ impl Proxy {
         }
         response.map(|b| b.boxed())
     }
+}
+
+/// Cloudflare's way of saying that this is a challenge, not an answer.
+fn is_bot_check(headers: &HeaderMap) -> bool {
+    headers
+        .get("cf-mitigated")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"challenge"))
+}
+
+/// Messages are JSON, whatever the request that opened the socket was.
+fn message_head(head: Head) -> Head {
+    Head {
+        request_type: "application/json".into(),
+        request_encoding: String::new(),
+        ..head
+    }
+}
+
+fn file(kind: &'static str, content: impl Into<Bytes>) -> Response<ProxyBody> {
+    let body = Full::new(content.into()).map_err(|e: Infallible| match e {});
+    let mut response = Response::new(body.boxed());
+    let kind = header::HeaderValue::from_static(kind);
+    response.headers_mut().insert(header::CONTENT_TYPE, kind);
+    response
 }
 
 fn text(headers: &HeaderMap, name: HeaderName) -> String {

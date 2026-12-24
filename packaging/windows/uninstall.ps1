@@ -22,6 +22,10 @@ if ([Environment]::GetEnvironmentVariable('HTTPS_PROXY', 'Machine') -eq 'http://
     [Environment]::SetEnvironmentVariable('HTTPS_PROXY', $null, 'Machine')
     [Environment]::SetEnvironmentVariable('NO_PROXY', $null, 'Machine')
 }
+foreach ($browser in 'Google\Chrome', 'Microsoft\Edge', 'BraveSoftware\Brave') {
+    $list = "HKLM:\SOFTWARE\Policies\$browser\ExtensionInstallForcelist"
+    if (Test-Path $list) { Remove-ItemProperty $list 8877 -ErrorAction SilentlyContinue }
+}
 if (Test-Path $root) {
     $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $root).Thumbprint
     Remove-Item "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue

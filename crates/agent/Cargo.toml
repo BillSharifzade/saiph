@@ -39,6 +39,7 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
+zip = { version = "7", default-features = false }
 zstd = "0.13"
 
 [target.'cfg(unix)'.dependencies]

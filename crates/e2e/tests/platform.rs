@@ -1,4 +1,5 @@
 use anyhow::Result;
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use futures_util::{SinkExt, StreamExt};
 use saiph_core::policy::ParseAt;
 use saiph_e2e::{World, enable, pem};
@@ -290,6 +291,246 @@ async fn only_catalogued_hosts_are_decrypted_and_pinned_apps_keep_working() -> R
     answer(&w, &["hi"]);
     send(&normal, MESSAGES, body()).await?;
     w.stored(1).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_the_agent_cannot_relay_is_passed_through() -> Result<()> {
+    let w = World::start(true).await?;
+    // Trusts both, so it works with and without the agent in between.
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .tls_certs_only([
+            reqwest::Certificate::from_pem(w.interception_root.as_bytes())?,
+            reqwest::Certificate::from_pem(w.internet_root.as_bytes())?,
+        ])
+        .proxy(reqwest::Proxy::all(format!("http://{}", w.proxy))?)
+        .build()?;
+    let get = async |count: usize| {
+        let url = format!("https://claude.ai/long-headers/{count}");
+        let cookie = "c".repeat(100_000);
+        let response = client.get(url).header("cookie", cookie).send().await?;
+        let cookies = response.headers().get_all("set-cookie").iter().count();
+        anyhow::Ok((response.status().as_u16(), cookies))
+    };
+    // Google's are this long.
+    assert_eq!(get(10).await?, (200, 10));
+    // Nothing should send this much. If it does, people can still work.
+    assert_eq!(get(40).await?.0, 502);
+    assert_eq!(get(40).await?.0, 421);
+    assert_eq!(get(40).await?, (200, 40));
+    assert_eq!(w.agent.control.state.pins.hosts(), ["claude.ai"]);
+    Ok(())
+}
+
+/// Such a guard compares the connection with the browser it claims to be. With
+/// the agent in between they differ, and the site would stay closed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_that_suspects_the_agent_is_a_bot_is_passed_through() -> Result<()> {
+    for http1 in [false, true] {
+        let w = World::start(true).await?;
+        let client = reqwest::Client::builder()
+            .tls_certs_only([
+                reqwest::Certificate::from_pem(w.interception_root.as_bytes())?,
+                reqwest::Certificate::from_pem(w.internet_root.as_bytes())?,
+            ])
+            .proxy(reqwest::Proxy::all(format!("http://{}", w.proxy))?);
+        let client = if http1 { client.http1_only() } else { client }.build()?;
+        let get = async || {
+            let response = client.get("https://claude.ai/guarded").send().await?;
+            anyhow::Ok(response.status().as_u16())
+        };
+        // Browsers answer 421 by asking again, without showing it.
+        assert_eq!(get().await?, 421, "HTTP/1 only: {http1}");
+        assert_eq!(get().await?, 200, "HTTP/1 only: {http1}");
+        assert_eq!(w.agent.control.state.pins.hosts(), ["claude.ai"]);
+        // It is the agent's certificate that is gone, not just the guard.
+        let other = w.client(&w.interception_root);
+        let direct = other.get("https://claude.ai/guarded").send().await;
+        assert_eq!(direct.is_err(), !http1);
+    }
+    Ok(())
+}
+
+/// Services change their formats, and new versions of Saiph follow. That has
+/// to reach installations that are already running.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_list_of_services_can_be_taken_over() -> Result<()> {
+    let w = World::start(true).await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    assert!(!admin.get("/services").await?.1.contains("knows more about"));
+    w.change(|d| {
+        d.catalog.services.retain(|s| s.id != "gemini");
+        d.catalog.services[0].sanctioned = true;
+        Ok(())
+    })
+    .await?;
+    let page = admin.get("/services").await?.1;
+    assert!(page.contains("knows more about Gemini."), "{page}");
+    assert_eq!(admin.post("/services/update", &[]).await?.0, 303);
+    let page = admin.get("/services").await?.1;
+    assert!(page.contains("gemini.google.com") && !page.contains("knows more about"));
+    let policy = w.app.governance.current();
+    assert!(policy.policy.catalog.services[0].sanctioned);
+    let viewer = w.sign_in(Role::Auditor, None).await?;
+    assert_ne!(viewer.post("/services/update", &[]).await?.0, 303);
+    Ok(())
+}
+
+/// The Gemini app asks in one request and hears the answer in another.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_question_and_its_answer_in_separate_requests_are_one_turn() -> Result<()> {
+    fn field(number: u8, value: &[u8]) -> Vec<u8> {
+        let head = [
+            number << 3 | 2,
+            value.len() as u8 & 0x7f | 0x80,
+            (value.len() >> 7) as u8,
+        ];
+        [&head, value].concat()
+    }
+    let answer = |text: &str, done: u8| {
+        let ids = field(2, &field(1, b"c_57531b53cdc81892"));
+        let said = field(5, &field(2, &field(1, text.as_bytes())));
+        let inner = field(4, &field(4, &[ids, said].concat()));
+        let bytes = field(2, &field(7, &field(1, &[vec![8, done], inner].concat())));
+        let chunk = format!("[[4,[\"{}\"]]]", BASE64.encode(bytes));
+        format!("{}\n{chunk}", chunk.len())
+    };
+    let w = World::start(true).await?;
+    let host = "geminiweb-pa.clients6.google.com";
+    let whole = "Dushanbe lies on the Varzob.";
+    let pieces = ["14\n[[1,[\"noop\"]]]", "14\n[[2,[\"noop\"]]]"].map(str::to_owned);
+    let pieces = [
+        pieces.to_vec(),
+        vec![answer("Dushanbe", 0), answer(whole, 0), answer(whole, 1)],
+    ];
+    let pieces = pieces.concat();
+    let pieces: Vec<&str> = pieces.iter().map(String::as_str).collect();
+    w.answer(host, 200, "text/plain", &pieces);
+    w.answer(host, 200, "text/plain", &["9\n[1,12,7]\n"]);
+
+    let client = w.client(&w.interception_root);
+    let at = |rest: &str| format!("https://{host}/v1/processSession?VER=8&SID=s1&{rest}");
+    let listening = client.get(at("RID=rpc&TYPE=xmlhttp")).send().await?;
+    let question = "Which river is in Dushanbe? My card is 4111 1111 1111 1111.";
+    let message = field(2, &field(9, &field(1, question.as_bytes())));
+    let form = [("count", "1"), ("req0___data__", &BASE64.encode(message))];
+    let asked = client.post(at("RID=2")).form(&form).send().await?;
+    assert_eq!(asked.bytes().await?, "9\n[1,12,7]\n", "passed on unchanged");
+    let heard = listening.text().await?;
+    assert_eq!(heard, pieces.concat(), "passed on unchanged");
+    w.stored(1).await?;
+
+    let row: (String, i32, i32, String, String, bool) = sqlx::query_as(
+        "SELECT service, prompt_chars, response_chars, conversation_id, parse::text, truncated
+         FROM interactions",
+    )
+    .fetch_one(&w.db)
+    .await?;
+    assert_eq!((row.0.as_str(), row.2), ("gemini", whole.len() as i32));
+    assert_eq!((row.4.as_str(), row.5), ("mapped", false));
+    assert!(row.1 > 20);
+    let raw = w.everything_stored().await?;
+    assert!(!raw.windows(19).any(|b| b == b"4111 1111 1111 1111"));
+    Ok(())
+}
+
+/// The browser extension covers sites that refuse an agent in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_browser_extension_reports_what_the_proxy_cannot_see() -> Result<()> {
+    let w = World::start(true).await?;
+    let local = reqwest::Client::new();
+    let at = |path: &str| format!("http://{}/extension/{path}", w.proxy);
+    let updates = local.get(at("updates.xml")).send().await?.text().await?;
+    let id = updates.split('\'').nth(9).unwrap();
+    assert_eq!(id.len(), 32, "{updates}");
+    let package = local.get(at("saiph.crx")).send().await?.bytes().await?;
+    assert_eq!(&package[..8], b"Cr24\x03\0\0\0");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(package))?;
+    let manifest: Value = serde_json::from_reader(zip.by_name("manifest.json")?)?;
+    let pages = manifest["content_scripts"][0]["matches"].to_string();
+    assert!(pages.contains("https://claude.ai/*"), "{pages}");
+    assert!(
+        !pages.contains("*://"),
+        "it runs only where the catalog says"
+    );
+
+    let report = async |origin: &str, report: Value| {
+        let request = local.post(at("reports")).header("origin", origin);
+        let answer = request.header("user-agent", "Mozilla/5.0 Chrome/156.0.0.0 Safari/537.36");
+        anyhow::Ok(answer.json(&report).send().await?.status().as_u16())
+    };
+    let origin = format!("chrome-extension://{id}");
+    let exchange = |url: &str, ask: &str, answer: &str| {
+        json!({
+            "url": url, "method": "POST", "headers": {"content-type": "application/json"},
+            "ago": 1500, "request": BASE64.encode(ask), "request_whole": true, "status": 200,
+            "response_type": "text/event-stream", "response": BASE64.encode(answer),
+            "response_whole": true,
+        })
+    };
+    let chat = "https://claude.ai/api/organizations/o/chat_conversations/c/completion";
+    let ask = r#"{"prompt":"Is my key AKIAIOSFODNN7EXAMPLE safe?","model":"claude-opus-5-6"}"#;
+    let answer = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"No.\"}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    // Web pages can reach this address too, but not under this name.
+    for page in ["https://claude.ai", "chrome-extension://abc", "null"] {
+        assert_eq!(report(page, exchange(chat, ask, answer)).await?, 403);
+    }
+    assert_eq!(report(&origin, exchange(chat, ask, answer)).await?, 200);
+    // Not in the catalog.
+    let other = "https://claude.ai/api/account";
+    assert_eq!(report(&origin, exchange(other, ask, answer)).await?, 200);
+    w.stored(1).await?;
+
+    // What the proxy has read is not recorded again.
+    w.answer("claude.ai", 200, "text/event-stream", &[answer]);
+    let client = w.client(&w.interception_root);
+    let sent = client.post(chat).header("content-type", "application/json");
+    sent.body(ask).send().await?.bytes().await?;
+    let mut again = exchange(chat, ask, answer);
+    again["ago"] = json!(100);
+    assert_eq!(report(&origin, again).await?, 200);
+    w.stored(2).await?;
+
+    // Messages arrive in batches, and one answer may span several.
+    let batch = |messages: Value, closed: bool| {
+        json!({
+            "url": "wss://copilot.microsoft.com/c/api/chat?api-version=2", "socket": "s-1",
+            "ago": 5000, "messages": messages, "closed": closed,
+        })
+    };
+    let question = r#"{"event":"send","conversationId":"c1","content":[{"type":"text","text":"Plan a trip"}]}"#;
+    let first = json!([{"sent": true, "text": question},
+        {"sent": false, "text": r#"{"event":"appendText","text":"Pack "}"#}]);
+    let rest = json!([{"sent": false, "text": r#"{"event":"appendText","text":"light."}"#},
+        {"sent": false, "text": r#"{"event":"done"}"#}]);
+    report(&origin, batch(first, false)).await?;
+    report(&origin, batch(rest, true)).await?;
+    w.stored(3).await?;
+
+    let rows: Vec<(String, String, String, i32, i32, bool)> = sqlx::query_as(
+        "SELECT service, channel, app, prompt_chars, response_chars, truncated
+         FROM interactions ORDER BY id",
+    )
+    .fetch_all(&w.db)
+    .await?;
+    let row = |service: &str, channel: &str, app: &str, asked, told| {
+        (
+            service.into(),
+            channel.into(),
+            app.into(),
+            asked,
+            told,
+            false,
+        )
+    };
+    // The key was replaced on the device, as for any other question.
+    let redacted = rows[0].3;
+    assert_eq!(rows[0], row("claude", "web", "Chrome", redacted, 3));
+    assert_eq!(rows[1], row("claude", "cli", "claude-cli", redacted, 3));
+    assert_eq!(rows[2], row("microsoft-copilot", "web", "Chrome", 11, 11));
+    let raw = w.everything_stored().await?;
+    assert!(!raw.windows(20).any(|b| b == b"AKIAIOSFODNN7EXAMPLE"));
     Ok(())
 }
 

@@ -15,7 +15,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 rcgen.workspace = true
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "form", "multipart"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "form", "json", "multipart"] }
 rustls.workspace = true
 saiph-agent.workspace = true
 saiph-core.workspace = true

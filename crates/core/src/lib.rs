@@ -10,3 +10,4 @@ pub mod model;
 pub mod parse;
 pub mod policy;
 pub mod redact;
+pub mod webchannel;

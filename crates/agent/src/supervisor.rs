@@ -6,6 +6,7 @@ use crate::{
     capture::{self, Recorder},
     config::{Config, create_private_dir},
     control::Control,
+    extension::Extension,
     identity::Identity,
     proxy::Proxy,
     state::State,
@@ -45,11 +46,12 @@ impl Agent {
             tracing::warn!("ignoring the saved policy: {e:#}");
         }
 
-        let proxy = Arc::new(Proxy {
+        let proxy = Arc::new(Proxy::new(
             state,
-            recorder: recorder.clone(),
-            upstream: Upstream::new(upstream)?,
-        });
+            recorder.clone(),
+            Upstream::new(upstream)?,
+            Extension::load(&config.state_dir, config.listen)?,
+        ));
         let wake = Arc::new(Notify::new());
         let mut modules = JoinSet::new();
         let listener = bind(config.listen).await?;

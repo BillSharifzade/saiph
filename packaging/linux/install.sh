@@ -57,14 +57,17 @@ else
 fi
 
 # On Linux, browsers do not read the system's certificates. Their policies
-# also turn off encrypted host names, which the agent could not recognise.
+# also turn off encrypted host names, which the agent could not recognise, and
+# add the extension that records sites which refuse an agent in between.
 der=$(sed '/-----/d' $root | tr -d '\n')
+extension=$(runuser -u saiph -- /usr/bin/saiph-agent extension)
 for browser in opt/chrome chromium chromium-browser opt/edge brave; do
 	install -d -m 755 "/etc/$browser/policies/managed"
 	cat >"/etc/$browser/policies/managed/saiph.json" <<END
 {
   "CACertificates": ["$der"],
   "EncryptedClientHelloEnabled": false,
+  "ExtensionInstallForcelist": ["$extension"],
   "QuicAllowed": false
 }
 END

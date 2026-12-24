@@ -76,6 +76,12 @@ try {
     if ($pac -is [byte[]]) { $pac = [Text.Encoding]::UTF8.GetString($pac) }
     Check 'the proxy script names the services' ($pac -match 'api\.anthropic\.com')
 
+    $extension = (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist').8877
+    Check 'browsers are told to add the extension' ($extension -match '^[a-p]{32};http://127\.0\.0\.1:8877/')
+    $offered = (Invoke-WebRequest -UseBasicParsing ($extension -split ';')[1]).Content
+    if ($offered -is [byte[]]) { $offered = [Text.Encoding]::UTF8.GetString($offered) }
+    Check 'and the agent offers it' ($offered -match ($extension -split ';')[0])
+
     # Windows programs find the agent by themselves, through the proxy script,
     # and accept its certificate, because it is in the system's store.
     $ask = {
@@ -106,6 +112,7 @@ try {
     Wait-For 'the service is gone' { -not (Get-Service SaiphAgent -ErrorAction SilentlyContinue) }
     Check 'the files are gone' (-not (Test-Path "$env:ProgramFiles\Saiph") -and -not (Test-Path "$env:ProgramData\Saiph"))
     Check 'the certificate is gone' (-not (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -Match 'Saiph'))
+    Check 'the extension is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist').8877)
     Check 'the proxy setting is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings').AutoConfigURL)
     Write-Host 'Windows works.'
 } catch {

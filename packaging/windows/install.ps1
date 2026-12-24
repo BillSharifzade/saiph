@@ -79,6 +79,22 @@ $firefox = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Certificates'
 if (-not (Test-Path $firefox)) { New-Item -Force $firefox | Out-Null }
 Set-ItemProperty $firefox ImportEnterpriseRoots 1 -Type DWord
 
+# Records sites that refuse an agent in between. Chrome and Edge accept it only
+# on computers that are managed: joined to a domain, or enrolled in Entra or in
+# the browser's own cloud management.
+$extension = & $exe extension
+if ($LASTEXITCODE -ne 0) { throw 'The browser extension could not be prepared.' }
+foreach ($browser in 'Google\Chrome', 'Microsoft\Edge', 'BraveSoftware\Brave') {
+    $list = "HKLM:\SOFTWARE\Policies\$browser\ExtensionInstallForcelist"
+    if (-not (Test-Path $list)) { New-Item -Force $list | Out-Null }
+    # Other entries keep their numbers.
+    Set-ItemProperty $list 8877 $extension -Type String
+}
+$computer = Get-CimInstance Win32_ComputerSystem
+if (-not $computer.PartOfDomain -and -not (Test-Path 'HKLM:\SYSTEM\CurrentControlSet\Control\CloudDomainJoin\JoinInfo\*')) {
+    Write-Warning 'This computer is not managed, so Chrome and Edge will not add the extension. Sites that refuse the agent, such as claude.ai, then work but are not recorded in browsers.'
+}
+
 # The PAC file sends only catalogued AI hosts to the agent and falls back to a
 # direct connection when it does not answer.
 $policy = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\CurrentVersion\Internet Settings'

@@ -23,7 +23,7 @@ use std::{
         atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
     task::{Context, Poll, ready},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, mpsc};
 
@@ -83,6 +83,14 @@ pub struct Head {
     pub path: String,
     pub request_type: String,
     pub request_encoding: String,
+}
+
+impl Head {
+    /// Whether one request and its answer are a turn by themselves.
+    pub fn is_whole_exchange(&self) -> bool {
+        let parser = self.active.catalog.catalog().parsers.get(&self.parser);
+        parser.is_none_or(|p| p.channel.is_none())
+    }
 }
 
 /// Follows one exchange. Dropping it, for whatever reason, submits it.
@@ -149,6 +157,12 @@ impl Recorder {
 
 /// For conversations that arrive as messages rather than as two bodies.
 impl Pending {
+    /// For what is only heard of afterwards.
+    pub fn began(&mut self, ago: Duration) {
+        self.started = self.started.checked_sub(ago).unwrap_or(self.started);
+        self.captured_at -= ago;
+    }
+
     pub fn sent(&mut self, data: &[u8]) {
         self.request
             .lock()
@@ -179,6 +193,11 @@ impl Pending {
             inner,
             copy: self.request.clone(),
         }
+    }
+
+    /// Nothing was asked or answered after all.
+    pub fn forget(mut self) {
+        self.head = None;
     }
 
     pub fn response_body(self, inner: Incoming) -> ResponseTee {

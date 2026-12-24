@@ -11,9 +11,9 @@ use std::{
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 
 /// An answer without an end marker counts as finished after this silence.
-const SILENCE: Duration = Duration::from_secs(60);
+pub const SILENCE: Duration = Duration::from_secs(60);
 /// SignalR, a protocol on top of WebSocket, ends each record with this.
-const RECORD_END: char = '\u{1e}';
+pub const RECORD_END: char = '\u{1e}';
 
 /// Collects the text messages in one direction of a connection.
 struct Frames {
@@ -131,7 +131,7 @@ impl Frames {
 }
 
 /// Cuts a connection into turns: each question a person sends starts one.
-struct Turns<F> {
+pub struct Turns<F> {
     /// Describes the next turn, or `None` while nothing may be recorded.
     head: F,
     recorder: Recorder,
@@ -140,7 +140,16 @@ struct Turns<F> {
 }
 
 impl<F: Fn() -> Option<Head>> Turns<F> {
-    fn asked(&mut self, message: &str) {
+    pub fn new(recorder: Recorder, head: F) -> Self {
+        Self {
+            head,
+            recorder,
+            current: None,
+            heard: Instant::now(),
+        }
+    }
+
+    pub fn asked(&mut self, message: &str) {
         let Some(head) = (self.head)() else {
             self.current = None;
             return;
@@ -163,7 +172,7 @@ impl<F: Fn() -> Option<Head>> Turns<F> {
         self.heard = Instant::now();
     }
 
-    fn answered(&mut self, message: &str) {
+    pub fn answered(&mut self, message: &str) {
         let Some((pending, parser)) = &mut self.current else {
             return;
         };
@@ -175,9 +184,20 @@ impl<F: Fn() -> Option<Head>> Turns<F> {
         }
     }
 
-    fn finish(&mut self) {
+    pub fn ends(&self, message: &serde_json::Value) -> bool {
+        let current = self.current.as_ref();
+        current.is_some_and(|(p, parser)| p.ends_answer(parser, &message.to_string()))
+    }
+
+    pub fn finish(&mut self) {
         if let Some((mut pending, _)) = self.current.take() {
             pending.finished();
+        }
+    }
+
+    pub fn finish_if_silent(&mut self) {
+        if self.heard.elapsed() > SILENCE {
+            self.finish();
         }
     }
 }
@@ -210,12 +230,7 @@ pub async fn relay<C, S>(
     C: AsyncRead + AsyncWrite,
     S: AsyncRead + AsyncWrite,
 {
-    let turns = Mutex::new(Turns {
-        head,
-        recorder,
-        current: None,
-        heard: Instant::now(),
-    });
+    let turns = Mutex::new(Turns::new(recorder, head));
     let lock = || turns.lock().unwrap_or_else(|e| e.into_inner());
     let (from_client, to_client) = tokio::io::split(client);
     let (from_server, to_server) = tokio::io::split(server);
@@ -229,10 +244,7 @@ pub async fn relay<C, S>(
     let silence = async {
         loop {
             tokio::time::sleep(SILENCE / 4).await;
-            let mut turns = lock();
-            if turns.heard.elapsed() > SILENCE {
-                turns.finish();
-            }
+            lock().finish_if_silent();
         }
     };
     tokio::select! {

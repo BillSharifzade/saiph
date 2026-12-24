@@ -60,22 +60,26 @@ pub async fn read<S: AsyncRead + Unpin>(mut stream: S) -> io::Result<(Option<Hel
 }
 
 fn fingerprint(hello: &rustls::server::ClientHello) -> u64 {
+    let suites = hello.cipher_suites().iter().map(|s| u16::from(*s));
+    let schemes = hello.signature_schemes().iter().map(|s| u16::from(*s));
+    let alpn = hello.alpn().into_iter().flatten();
+    summary(suites, schemes, alpn)
+}
+
+fn summary<'a>(
+    suites: impl Iterator<Item = u16>,
+    schemes: impl Iterator<Item = u16>,
+    alpn: impl Iterator<Item = &'a [u8]>,
+) -> u64 {
+    // Browsers insert random "GREASE" values to keep servers tolerant.
+    let filler = |id: u16| id & 0x0f0f == 0x0a0a;
+    let suites: Vec<u16> = suites.filter(|id| !filler(*id)).collect();
+    let schemes: Vec<u16> = schemes.filter(|id| !filler(*id)).collect();
+    let alpn: Vec<&[u8]> = alpn
+        .filter(|p| !matches!(p, [a, b] if filler(u16::from_be_bytes([*a, *b]))))
+        .collect();
     let mut hasher = DefaultHasher::new();
-    for suite in hello.cipher_suites() {
-        let id = u16::from(*suite);
-        // Browsers insert random GREASE values to keep servers tolerant.
-        if id & 0x0f0f != 0x0a0a {
-            id.hash(&mut hasher);
-        }
-    }
-    for scheme in hello.signature_schemes() {
-        u16::from(*scheme).hash(&mut hasher);
-    }
-    hello
-        .alpn()
-        .into_iter()
-        .flatten()
-        .for_each(|p| p.hash(&mut hasher));
+    (suites, schemes, alpn).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -109,5 +113,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_browser_is_recognised_on_every_connection() {
+        let chrome = |filler: u16, scheme: u16, h2: &[u8]| {
+            let grease = filler.to_be_bytes();
+            let alpn: [&[u8]; 3] = [&grease, h2, b"http/1.1"];
+            summary(
+                [filler, 0x1301, 0x1302].into_iter(),
+                [filler, 0x0904, scheme].into_iter(),
+                alpn.into_iter(),
+            )
+        };
+        let one = chrome(0xdada, 0x0403, b"h2");
+        assert_eq!(one, chrome(0x0a0a, 0x0403, b"h2"));
+        assert_ne!(one, chrome(0xdada, 0x0804, b"h2"));
+        assert_ne!(one, chrome(0xdada, 0x0403, b"h3"));
     }
 }

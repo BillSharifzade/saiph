@@ -8,6 +8,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 /// Policy, catalog and certificate change together or not at all.
 pub struct Active {
@@ -42,10 +43,17 @@ impl State {
     }
 }
 
+/// Stands for every client, for hosts whose answers the agent cannot relay.
+pub const EVERYONE: u64 = 0;
+
 /// Clients that refuse our certificate, usually because they pin the real
 /// one. After a few refusals they are passed through, so the app works.
 #[derive(Debug, Default)]
-pub struct Pins(Mutex<HashMap<(String, u64), Pin>>);
+pub struct Pins {
+    known: Mutex<HashMap<(String, u64), Pin>>,
+    /// Woken whenever another client is passed through.
+    changed: Notify,
+}
 
 #[derive(Debug, Default)]
 struct Pin {
@@ -59,7 +67,7 @@ const MAX_PINS: usize = 4096;
 
 impl Pins {
     fn with<T>(&self, f: impl FnOnce(&mut HashMap<(String, u64), Pin>) -> T) -> T {
-        f(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()))
+        f(&mut self.known.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// `client` is a fingerprint, so one pinned app does not stop capture
@@ -67,31 +75,63 @@ impl Pins {
     /// TLS library look alike and are passed through together.
     pub fn pass(&self, host: &str, client: u64) -> bool {
         self.with(|pins| {
-            pins.get(&(host.to_owned(), client))
-                .and_then(|p| p.pass_until)
-                .is_some_and(|until| until > Instant::now())
+            [client, EVERYONE].into_iter().any(|client| {
+                pins.get(&(host.to_owned(), client))
+                    .and_then(|p| p.pass_until)
+                    .is_some_and(|until| until > Instant::now())
+            })
         })
     }
 
     /// Returns true when this refusal is the one that opens the bypass.
     pub fn refused(&self, host: &str, client: u64) -> bool {
-        self.with(|pins| {
+        let enough = self.with(|pins| {
             if pins.len() >= MAX_PINS {
                 pins.retain(|_, p| p.pass_until.is_some_and(|t| t > Instant::now()));
             }
             let pin = pins.entry((host.to_owned(), client)).or_default();
             pin.refusals += 1;
-            if pin.refusals < REFUSALS {
-                return false;
-            }
-            pin.refusals = 0;
-            pin.pass_until = Some(Instant::now() + PASS_FOR);
-            true
-        })
+            pin.refusals >= REFUSALS
+        });
+        if enough {
+            self.open(host, client);
+        }
+        enough
     }
 
+    /// Passes this client through at once.
+    pub fn open(&self, host: &str, client: u64) {
+        self.with(|pins| {
+            let pass_until = Some(Instant::now() + PASS_FOR);
+            let pin = Pin {
+                refusals: 0,
+                pass_until,
+            };
+            pins.insert((host.to_owned(), client), pin);
+        });
+        self.changed.notify_waiters();
+    }
+
+    /// Resolves once this client is passed through.
+    pub async fn opened(&self, host: &str, client: u64) {
+        loop {
+            let changed = self.changed.notified();
+            if self.pass(host, client) {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Forgets earlier refusals. A connection made just before the client was
+    /// passed through does not end that.
     pub fn accepted(&self, host: &str, client: u64) {
-        self.with(|pins| pins.remove(&(host.to_owned(), client)));
+        self.with(|pins| {
+            let key = (host.to_owned(), client);
+            if pins.get(&key).is_some_and(|p| p.pass_until.is_none()) {
+                pins.remove(&key);
+            }
+        });
     }
 
     pub fn hosts(&self) -> Vec<String> {
@@ -127,5 +167,8 @@ mod tests {
         pins.refused("claude.ai", 1);
         pins.accepted("claude.ai", 1);
         assert!(!pins.refused("claude.ai", 1));
+        pins.open("claude.ai", 1);
+        pins.accepted("claude.ai", 1);
+        assert!(pins.pass("claude.ai", 1));
     }
 }

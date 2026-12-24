@@ -4,6 +4,7 @@ use saiph_agent::{
     VERSION,
     config::{Config, DEFAULT_CONFIG, default_status_file},
     control::StatusReport,
+    extension::Extension,
     identity,
     supervisor::Agent,
     upstream::UpstreamOptions,
@@ -38,6 +39,8 @@ enum Command {
         #[arg(long, default_value_os_t = default_status_file())]
         file: PathBuf,
     },
+    /// Print the browser extension's entry for `ExtensionInstallForcelist`
+    Extension,
     /// Entry point for the Windows service manager
     #[cfg(windows)]
     Service,
@@ -61,6 +64,11 @@ fn main() -> Result<()> {
         return windows_service_host::dispatch(cli.config);
     }
     let config = Config::load(&cli.config)?;
+    if matches!(cli.command, Command::Extension) {
+        let extension = Extension::load(&config.state_dir, config.listen)?;
+        println!("{}", extension.policy_entry());
+        return Ok(());
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // A background service should not compete for every core.
         .worker_threads(2)
