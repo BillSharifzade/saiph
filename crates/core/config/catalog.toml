@@ -48,6 +48,12 @@ hosts = ["chatgpt.com", "chat.openai.com"]
 paths = ['^/backend-(api|anon)/(f/)?conversation$']
 parser = "chatgpt-web"
 
+# People who are not signed in.
+[[services.matchers]]
+hosts = ["chatgpt.com"]
+paths = ['^/unauth-mweb/conversation/updates$']
+parser = "chatgpt-guest"
+
 [[services.matchers]]
 hosts = ["*.oaiusercontent.com"]
 methods = ["PUT", "POST"]
@@ -292,6 +298,17 @@ turns = { list = ["messages"], role = "author.role", content = "content", answer
 [parsers.chatgpt-web.response]
 format = "chatgpt_web"
 done = ["[DONE]", "type=message_stream_complete"]
+
+[parsers.chatgpt-guest.request]
+format = "form"
+prompt = ["prompt"]
+conversation = ["conversationState.backendConversationId"]
+
+[parsers.chatgpt-guest.response]
+deltas = [{ when = "type=content", text = "markdown" }]
+snapshots = ["dil.fallbackMarkdown"]
+done = ["type=end"]
+conversation = ["detail.conversationId"]
 
 [parsers.gemini-web.request]
 format = "gemini_web"

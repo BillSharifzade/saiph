@@ -156,6 +156,8 @@ pub struct ChannelSpec {
 pub enum RequestFormat {
     #[default]
     Json,
+    /// An HTML form, read as an object. Fields may hold JSON themselves.
+    Form,
     /// The form-encoded RPC envelope of the Gemini web app.
     GeminiWeb,
     Heuristic,
@@ -198,7 +200,8 @@ pub struct Turns {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseFormat {
-    /// Decide between SSE, a JSON object and a JSON array by content.
+    /// Decide between SSE, JSON lines, a JSON object and a JSON array by
+    /// content.
     #[default]
     Auto,
     /// ChatGPT web: message snapshots, or JSON-patch style deltas.
@@ -214,6 +217,10 @@ pub struct ResponseSpec {
     /// Text in a non-streamed answer.
     pub text: Vec<String>,
     pub deltas: Vec<Delta>,
+    /// Text that repeats the whole answer so far in each event. The last one
+    /// wins over `deltas`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub snapshots: Vec<String>,
     /// `[DONE]`, or `path=value` conditions that end a stream.
     pub done: Vec<String>,
     pub model: Vec<String>,

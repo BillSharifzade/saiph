@@ -17,8 +17,11 @@ COPY Cargo.toml Cargo.lock ./
 COPY packaging/linux packaging/linux
 COPY packaging/windows packaging/windows
 COPY crates crates
+# How many files to compile at once. Each takes up to 1.5 GB of memory.
+ARG JOBS=4
 # One step, so that the build directory never becomes part of a layer.
-RUN cargo build --release --locked -p saiph-server \
+RUN export CARGO_BUILD_JOBS="$JOBS" \
+ && cargo build --release --locked -p saiph-server \
  && cargo zigbuild --release --locked -p saiph-agent --target x86_64-unknown-linux-gnu.2.28 \
  && cargo build --release --locked -p saiph-agent --target x86_64-pc-windows-gnu \
  && mkdir -p /out/agents/linux-x86_64 /out/agents/windows-x86_64 /out/data \

@@ -28,7 +28,9 @@ function Native([scriptblock] $run) {
 $pg = if ($env:PGBIN) { $env:PGBIN } else { (Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin' | Select-Object -Last 1).FullName }
 Native { & "$pg\initdb.exe" -U saiph -A trust --no-sync -E UTF8 --locale=C -D "$work\pg" } | Out-Null
 # pg_ctl drops administrator rights, without which PostgreSQL refuses to start.
-Start-Process "$pg\pg_ctl.exe" -ArgumentList "-D `"$work\pg`" -o `"-p 54329`" -l `"$work\pg.log`" -w start" -NoNewWindow -Wait
+# Not -Wait, which would wait for the database itself to end.
+$start = Start-Process "$pg\pg_ctl.exe" -ArgumentList "-D `"$work\pg`" -o `"-p 54329`" -l `"$work\pg.log`" -w start" -NoNewWindow -PassThru
+if (-not $start.WaitForExit(60000)) { throw 'PostgreSQL did not start.' }
 Copy-Item "$repo\target\release\saiph-agent.exe" "$work\agents\windows-x86_64\"
 @"
 database_url = 'postgres://saiph@127.0.0.1:54329/postgres'

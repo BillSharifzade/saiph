@@ -412,15 +412,17 @@ impl Proxy {
     }
 
     /// Asks the client to repeat a request on a new connection, which then
-    /// goes to the service itself. Browsers do so without telling the user.
+    /// goes to the service itself. Chromium does so without telling the user.
+    /// Firefox shows the page, so the page asks again.
     async fn repeat(http1: bool) -> Response<ProxyBody> {
         // The news that the old connections are closing has to arrive first, or
         // the repeated request would come back on one of them.
         tokio::time::sleep(Duration::from_millis(50)).await;
-        let mut again = plain(
-            StatusCode::MISDIRECTED_REQUEST,
-            "please repeat this request\n",
+        let mut again = file(
+            "text/html; charset=utf-8",
+            "<!DOCTYPE html><meta http-equiv=\"refresh\" content=\"0\"><title>Connecting</title><p>Connecting again. If nothing happens, reload the page.\n",
         );
+        *again.status_mut() = StatusCode::MISDIRECTED_REQUEST;
         if http1 {
             let close = header::HeaderValue::from_static("close");
             again.headers_mut().insert(header::CONNECTION, close);

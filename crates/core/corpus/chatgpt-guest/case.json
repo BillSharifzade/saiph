@@ -1,0 +1,14 @@
+{
+  "host": "chatgpt.com",
+  "method": "POST",
+  "path": "/unauth-mweb/conversation/updates",
+  "service": "chatgpt",
+  "request_type": "application/x-www-form-urlencoded;charset=UTF-8",
+  "response_type": "application/vnd.openai.conversation-source+ndjson; charset=utf-8",
+  "expect": {
+    "prompt": "Why is a sunset red? Two sentences.",
+    "response": "A sunset appears red because sunlight travels through more of Earth's atmosphere, scattering shorter wavelengths like blue and violet light away. This leaves longer wavelengths, such as red and orange, to reach our eyes.",
+    "conversation_id": "00000000-0000-4000-8000-000000000001",
+    "truncated": false
+  }
+}

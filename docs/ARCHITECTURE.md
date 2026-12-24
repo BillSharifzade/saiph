@@ -25,6 +25,24 @@ catalog's hosts. A stolen device key therefore cannot impersonate a bank. The
 root key never leaves the backend. Identity providers, banks and similar hosts
 are on a compiled-in list that no policy can override.
 
+**Conversations over many requests.** The Gemini app sends a question in one
+request and hears the answer in another. The agent joins them by the session
+they name. Which numbered fields hold the text is in the catalog.
+
+**Sites that refuse the agent.** Some services compare a connection with the
+browser it claims to come from, and answer with a check for robots when the two
+differ. The agent does not imitate a browser to get past that. It asks the
+browser to connect again, lets that client through untouched for 24 hours, and
+leaves the recording to its browser extension.
+
+**Browser extension.** It runs only on pages of catalogued services, copies the
+requests that the catalog asks for, and hands them to the agent on the same
+computer, where they meet the same rules as other traffic: personal accounts,
+redaction, encryption. The agent signs the extension with a key of its own,
+serves it, and accepts reports only from it. A request that the agent has read
+itself is not recorded twice. The installer adds it through browser policy, and
+the browser shows that it is there.
+
 **Pinned apps.** If a client refuses the certificate twice, its connections to
 that host pass through untouched for 24 hours and the console shows the host.
 Clients are told apart by their TLS fingerprint, so programs built on the same
@@ -108,6 +126,7 @@ accounts, and nobody can change their own.
 |---|---|---|
 | Kafka, ClickHouse, OpenSearch | PostgreSQL | The specification estimates 360,000 events a month. One database holds that and is one thing to run. The queue and the event table are each used in one module, so they can be replaced |
 | Next.js console | Pages rendered in Rust | "Realize it using Rust". It also allows a strict content policy with no inline script |
+| Everything in Rust | The browser extension is JavaScript | Browsers run nothing else in a page |
 | `os_user` on every event | Kept only in the account table | On the event it would defeat the pseudonym |
 | One event per direction | One per prompt and answer | They are always read together |
 | Classification by a language model | Optional | Sending prompts to a model is a decision about data processing that should be yours |

@@ -62,11 +62,11 @@ docker compose cp server:/var/lib/saiph-server/keys ./saiph-keys
 5. Put an HTTPS proxy in front of the console port and keep the `Host` header.
    Sign-in needs HTTPS (or `localhost`).
 
-### Text in S3 or MinIO
+### Text in S3
 
 Set `content_store = "s3://bucket/prefix"` and the usual `AWS_*` variables, with
-`AWS_ENDPOINT` for MinIO. Text is encrypted before it is stored there. Turn
-bucket versioning off, or deletion will not delete.
+`AWS_ENDPOINT` for other stores that speak S3. Text is encrypted before it is
+stored there. Turn bucket versioning off, or deletion will not delete.
 
 ### Company sign-in
 
@@ -96,6 +96,21 @@ works for as many devices and days as you choose. For Intune, SCCM, Ansible or
 an image, download the same package as a file and run its installer as root or
 Administrator. Running it again updates the agent and keeps its identity.
 
+**Browsers.** Some sites, claude.ai among them, turn away anything between them
+and the browser. The agent then lets the connection through unread, and a small
+extension records the conversation from inside the page. The installers add it
+to Chrome, Chromium, Edge and Brave through the policy
+`ExtensionInstallForcelist`. Four things to know:
+
+- On Windows, Chrome and Edge accept it only on managed computers: joined to a
+  domain, or enrolled in Entra or in the browser's own cloud management.
+- If you set that policy yourself, the browser may use only your list. Add the
+  entry that `saiph-agent extension` prints, run as root or Administrator. It
+  differs on every device.
+- Firefox takes only extensions signed by Mozilla, so there these sites work but
+  are not recorded. The same goes for private windows in every browser.
+- An open page keeps the version it was loaded with until it is reloaded.
+
 **Linux.** x86_64 with systemd and glibc 2.28 or newer: Debian 10, Ubuntu
 20.04, RHEL 8, Fedora, Arch, openSUSE. `install.sh` adds the service, the
 firewall redirect, the inspection certificate, and policies for Chrome,
@@ -121,7 +136,9 @@ security software may stop it.
 4. *Detection rules*: add names of projects, customers and products that should
    raise an alert.
 5. Turn recording on for a pilot group: enroll only their devices.
-6. **Check each service against real use** (*AI services*, "Read correctly")
+6. Try each service once in a browser on a pilot device, signed in as an
+   employee would be.
+7. **Check each service against real use** (*AI services*, "Read correctly")
    before relying on any number. Most mappings were written from known formats,
    not recorded traffic, and services change without notice. Those marked
    *Provisional* are a best guess.
@@ -152,8 +169,9 @@ each start.
 |---|---|
 | A device is *Silent* | Off, or its agent was stopped or removed. Capture has a gap |
 | *Lost* is not zero | Its offline buffer filled up |
-| *Passed through* lists a host | An app there pins certificates and is not recorded |
-| "Read correctly" falls | The service changed its format. Update its mapping |
+| *Passed through* lists a host | An app there pins certificates, or the site refuses the agent. Only the browser extension records it |
+| "Read correctly" falls | The service changed its format. Update Saiph, then the list under *AI services* |
+| *AI services* offers an update | A new version of Saiph knows more services or formats. Nothing changes until you accept |
 | "The log was tampered with" on the audit page | Preserve the database and compare it with the service logs |
 
 `saiph-server verify-audit` checks the log from a shell and is worth a daily
@@ -174,6 +192,9 @@ With Docker: `docker compose exec db pg_dump -U saiph saiph` and the volume
 - **An app fails behind the agent.** `saiph-agent status` shows whether its host
   is intercepted. Command-line tools often need the variables from
   `ca-environment.sh`. Pinned apps recover after two failed attempts.
+- **A site asks whether you are a robot, again and again.** The agent steps
+  aside when Cloudflare asks. If another kind of check appears only with the
+  agent, stop recording that service and report it.
 - **Stop recording everywhere.** Turn it off in the policy. Devices follow at
   their next contact, within the heartbeat interval.
 - **Stop one device.** *Revoke* it. It stops recording at its next contact and

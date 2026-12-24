@@ -26,7 +26,13 @@ elif [ $# -gt 0 ] && ! grep -qx "SAIPH_HOST=$1" .env; then
 	exit 1
 fi
 
-docker build -t saiph .
+# Leaves the computer usable, and does not run it out of memory.
+memory=$(awk '/^MemAvailable/ { print int($2 / 2 / 1024 / 1024) }' /proc/meminfo 2>/dev/null || echo 2)
+jobs=$(($(getconf _NPROCESSORS_ONLN) / 2))
+[ "${memory:-2}" -ge "$jobs" ] || jobs=${memory:-2}
+[ "$jobs" -ge 1 ] || jobs=1
+echo "Building, $jobs files at a time. The first time takes a while."
+docker build --build-arg JOBS="$jobs" -t saiph .
 docker compose up -d --wait
 url=$(sed -n 's/^SAIPH_URL=//p' .env)
 echo

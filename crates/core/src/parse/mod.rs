@@ -17,6 +17,7 @@ use content::{file_of, flatten, inline_files, push_line};
 use path::{first, first_string, holds, select, sum};
 use regex::Regex;
 use serde_json::Value;
+use std::borrow::Cow;
 
 /// Items without a role that mark a finished turn in the Responses API.
 const ANSWER_ITEMS: &[&str] = &["function_call", "custom_tool_call", "reasoning"];
@@ -82,7 +83,10 @@ fn read_request(spec: &RequestSpec, exchange: &Exchange) -> Option<Parsed> {
         return Some(out);
     }
 
-    let body: Value = serde_json::from_str(exchange.request).ok()?;
+    let body = match spec.format {
+        RequestFormat::Form => form(exchange.request),
+        _ => serde_json::from_str(exchange.request).ok()?,
+    };
     if spec.when.as_ref().is_some_and(|w| !holds(&body, w)) {
         return None;
     }
@@ -115,6 +119,16 @@ fn read_request(spec: &RequestSpec, exchange: &Exchange) -> Option<Parsed> {
         out.files.extend(file_of(value));
     }
     Some(out)
+}
+
+fn form(body: &str) -> Value {
+    let field = |(name, text): (Cow<str>, Cow<str>)| {
+        let json = text.starts_with(['{', '[']);
+        let json = json.then(|| serde_json::from_str(&text).ok()).flatten();
+        (name.into_owned(), json.unwrap_or_else(|| text.into()))
+    };
+    let fields = url::form_urlencoded::parse(body.as_bytes());
+    Value::Object(fields.map(field).collect())
 }
 
 /// Chat APIs re-send the whole thread every turn. Only what follows the last
@@ -199,13 +213,18 @@ fn read_response(spec: &ResponseSpec, body: &str, out: &mut Parsed) {
                 }
                 read_meta(spec, &v, out);
             }
-            Err(_) => out.truncated = true,
+            Err(_) => {
+                let lines = body.lines().map(serde_json::from_str::<Value>);
+                read_events(spec, &lines.flatten().collect::<Vec<_>>(), false, out);
+            }
         },
     }
 }
 
 fn read_events(spec: &ResponseSpec, events: &[Value], mut finished: bool, out: &mut Parsed) {
+    let mut snapshot = None;
     for event in events {
+        snapshot = first_string(event, &spec.snapshots).or(snapshot);
         for delta in &spec.deltas {
             if delta.when.as_ref().is_some_and(|w| !holds(event, w)) {
                 continue;
@@ -221,6 +240,7 @@ fn read_events(spec: &ResponseSpec, events: &[Value], mut finished: bool, out: &
         finished |= spec.done.iter().any(|d| holds(event, d));
         read_meta(spec, event, out);
     }
+    out.response = snapshot.unwrap_or_else(|| std::mem::take(&mut out.response));
     out.truncated = !finished;
 }
 
