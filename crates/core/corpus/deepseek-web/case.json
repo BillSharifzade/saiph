@@ -1,0 +1,14 @@
+{
+  "host": "chat.deepseek.com",
+  "method": "POST",
+  "path": "/api/v0/chat/completion",
+  "service": "deepseek",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "prompt": "Как посчитать НДС?",
+    "response": "Умножьте сумму на ставку налога.",
+    "conversation_id": "0f6d2c1e-6b1a-4f0e-9a51-2d1f3f5b7c11",
+    "truncated": false
+  }
+}

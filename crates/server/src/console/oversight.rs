@@ -9,13 +9,12 @@ use crate::{
 };
 use axum::{
     extract::{Query, State},
-    http::header,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use chrono::{DateTime, Utc};
 use maud::html;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 use sqlx::FromRow;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -28,7 +27,12 @@ pub struct AuditQuery {
 
 fn describe(action: &str) -> &str {
     match action {
-        "content.open" => "Opened captured text",
+        "access.open" => "Gave a reason to see names and text",
+        "content.open" => "Opened a conversation",
+        "content.list" => "Listed conversations with their text",
+        "content.search" => "Searched in captured text",
+        "person.open" => "Opened a person's page",
+        "person.export" => "Downloaded a person's data",
         "identity.reveal" => "Showed a person's name",
         "oversight.flag" => "Flagged unusual access",
         "alert.status" => "Changed an alert",
@@ -41,6 +45,10 @@ fn describe(action: &str) -> &str {
         "people.erase" => "Deleted a person's data",
         "user.create" => "Created a console account",
         "user.disable" => "Disabled a console account",
+        "user.enable" => "Enabled a console account",
+        "user.role" => "Changed a role",
+        "user.password" => "Set a password",
+        "notify.change" => "Changed where alerts are sent",
         "session.start" => "Signed in",
         other => other,
     }
@@ -50,12 +58,24 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
     s.need(Area::Audit)?;
     let only = q.only.as_deref().unwrap_or("all");
     let actions: Vec<&str> = match only {
-        "access" => vec!["content.open", "identity.reveal"],
+        "access" => vec![
+            "access.open",
+            "content.open",
+            "content.list",
+            "content.search",
+            "person.open",
+            "person.export",
+            "identity.reveal",
+        ],
         "flags" => vec!["oversight.flag"],
         "changes" => vec![
             "policy.publish",
             "user.create",
             "user.disable",
+            "user.enable",
+            "user.role",
+            "user.password",
+            "notify.change",
             "device.revoke",
             "people.erase",
             "people.match",
@@ -80,7 +100,11 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
         &s,
         "/audit",
         "Audit log",
-        "Who opened, showed or changed what. You cannot see captured text.",
+        if s.role.may(Area::Activity) {
+            "Who opened, showed or changed what."
+        } else {
+            "Who opened, showed or changed what. You cannot see captured text."
+        },
         html! {
             @match &chain {
                 Ok(n) => p class="state" { strong { "The log is intact." } " All " (ui::number(*n)) " entries were checked just now." },
@@ -97,12 +121,12 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
             @if entries.is_empty() { (ui::empty("No entries of this kind", "Entries appear as people use the console.")) }
             @else {
                 table class="rows" {
-                    thead { tr { th class="num" { "No." } th { "When (UTC)" } th { "Who" } th { "Action" } th { "What" } th { "Reason" } } }
+                    thead { tr { th class="num" { "No." } th { "When" } th { "Who" } th { "Action" } th { "What" } th { "Reason" } } }
                     tbody {
                         @for e in &entries {
                             tr {
                                 td class="num" { (e.seq) }
-                                td { time datetime=(e.at.to_rfc3339()) { (e.at.format("%Y-%m-%d %H:%M")) } }
+                                td { (ui::clock(e.at)) }
                                 td { (e.actor) }
                                 td { (describe(&e.action)) }
                                 td { code { (e.target) } @if let Some(p) = e.detail.get("person").and_then(Value::as_str) { div class="muted" { "of " code { (p) } } } }
@@ -121,7 +145,6 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
 
 #[derive(FromRow)]
 struct Mine {
-    id: Uuid,
     occurred_at: DateTime<Utc>,
     service: String,
     kind: String,
@@ -133,7 +156,7 @@ struct Mine {
 
 async fn mine(app: &App, person: Uuid, limit: i64) -> Result<Vec<Mine>, Fail> {
     Ok(sqlx::query_as(
-        "SELECT i.id, i.occurred_at, i.service, i.kind, i.topic, i.prompt_chars, i.response_chars, i.content_ref
+        "SELECT i.occurred_at, i.service, i.kind, i.topic, i.prompt_chars, i.response_chars, i.content_ref
          FROM interactions i JOIN people p ON p.pseud = i.pseud WHERE p.id = $1
          ORDER BY i.occurred_at DESC LIMIT $2",
     )
@@ -179,7 +202,7 @@ pub async fn me(State(app): State<Arc<App>>, s: Session) -> Page {
                 }
                 p { "Whatever looks like a password, key, email, phone number or card number is removed on your device, and again on arrival before anything is stored. This finds most of them, not all." }
                 p { "Uploaded files are not copied. If a service puts a document's text into your message, that text is treated like the rest of the message." }
-                p { "Text is deleted after " (current.backend.raw_days) " days, and the rest after " (current.backend.event_days) ". Your team sees totals only. Security can open a text or your name when a case requires it; each time is logged with a reason and checked by an auditor." }
+                p { "Text is deleted after " (current.backend.raw_days) " days, and the rest after " (current.backend.event_days) ". Your team sees totals only. Administrators and security can open your name and text after stating a reason; everything they view is logged with it." }
                 @if let Some(d) = &settings.disclosure {
                     p { "Basis: " (d.notice_reference) ", in effect from " (d.effective_from.format("%-d %B %Y")) "." @if let Some(url) = &d.notice_url { " " a href=(url) rel="noreferrer" { "Read the policy" } } }
                 }
@@ -216,28 +239,5 @@ pub async fn me(State(app): State<Arc<App>>, s: Session) -> Page {
 
 pub async fn export(State(app): State<Arc<App>>, s: Session) -> Result<Response, Fail> {
     let person = s.person_id.ok_or(Fail::NotFound)?;
-    let mut out = Vec::new();
-    for r in mine(&app, person, 10_000).await? {
-        let content = match &r.content_ref {
-            Some(key) => serde_json::to_value(app.content.get(r.id, key).await?)?,
-            None => Value::Null,
-        };
-        out.push(json!({
-            "id": r.id, "at": r.occurred_at, "service": r.service, "kind": r.kind,
-            "topic": r.topic, "text": content,
-        }));
-    }
-    let body =
-        serde_json::to_string_pretty(&json!({ "exported_at": Utc::now(), "interactions": out }))?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/json"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"my-ai-usage.json\"",
-            ),
-        ],
-        body,
-    )
-        .into_response())
+    super::activity::export_of(&app, person).await
 }

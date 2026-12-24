@@ -1,15 +1,25 @@
 use anyhow::Result;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use saiph_core::policy::ParseAt;
 use saiph_e2e::{World, enable, pem};
-use saiph_server::{audit, auth::Role, retention};
+use saiph_server::{
+    audit,
+    auth::Role,
+    config::{Security, Smtp},
+    notify, retention,
+};
 use serde_json::{Value, json};
 use std::{
     sync::Arc,
     sync::atomic::Ordering::SeqCst,
     time::{Duration, Instant},
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufStream},
+    net::{TcpListener, TcpStream},
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
 const MESSAGES: &str = "https://api.anthropic.com/v1/messages";
 
@@ -132,15 +142,18 @@ async fn a_leaked_secret_raises_an_alert_and_is_stored_nowhere() -> Result<()> {
     let id: uuid::Uuid = sqlx::query_scalar("SELECT id FROM interactions")
         .fetch_one(&w.db)
         .await?;
-    let content = format!("/interactions/{id}/content");
+    let conversation = format!("/conversations/{id}");
+    let (status, page) = security.get(&conversation).await?;
+    assert!(status == 200 && !page.contains("Why does"), "{page}");
     assert_eq!(
-        security.post(&content, &[("reason", "curious")]).await?.0,
+        security
+            .post("/access", &[("reason", "curious"), ("next", "/")])
+            .await?
+            .0,
         422
     );
-    let (status, page) = security
-        .post(&content, &[("reason", "Case 1042, key rotation")])
-        .await?;
-    assert_eq!(status, 200);
+    security.open_access("Case 1042, key rotation").await?;
+    let (_, page) = security.get(&conversation).await?;
     assert!(
         page.contains(">AWS key</span> fail?") && page.contains(">GitHub token</span> now."),
         "{page}"
@@ -442,18 +455,12 @@ async fn a_new_service_works_from_its_link_alone() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn websockets_are_relayed() -> Result<()> {
-    let w = World::start(true).await?;
-    let mut stream = tokio::net::TcpStream::connect(w.proxy).await?;
-    stream
-        .write_all(b"CONNECT chatgpt.com:443 HTTP/1.1\r\nHost: chatgpt.com:443\r\n\r\n")
-        .await?;
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(stream.read_u8().await?);
-    }
-    assert!(head.starts_with(b"HTTP/1.1 200"));
+/// A connection to `host` through the proxy, decrypted by the agent.
+async fn tls(w: &World, host: &'static str) -> Result<TlsStream<TcpStream>> {
+    let mut stream = TcpStream::connect(w.proxy).await?;
+    let ask = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+    stream.write_all(ask.as_bytes()).await?;
+    assert!(read_head(&mut stream).await?.starts_with("HTTP/1.1 200"));
     let mut roots = rustls::RootCertStore::empty();
     roots.add(pem(&w.interception_root))?;
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(
@@ -462,26 +469,95 @@ async fn websockets_are_relayed() -> Result<()> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    let mut tls = tokio_rustls::TlsConnector::from(Arc::new(config))
-        .connect("chatgpt.com".try_into()?, stream)
-        .await?;
+    Ok(TlsConnector::from(Arc::new(config))
+        .connect(host.try_into()?, stream)
+        .await?)
+}
+
+async fn read_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<String> {
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        head.push(stream.read_u8().await?);
+    }
+    Ok(String::from_utf8(head)?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_upgrades_are_relayed() -> Result<()> {
+    let w = World::start(true).await?;
+    let mut tls = tls(&w, "chatgpt.com").await?;
     tls.write_all(
         b"GET /ws HTTP/1.1\r\nHost: chatgpt.com\r\nConnection: Upgrade\r\nUpgrade: echo\r\n\r\n",
     )
     .await?;
-    let mut head = Vec::new();
-    while !head.ends_with(b"\r\n\r\n") {
-        head.push(tls.read_u8().await?);
-    }
-    assert!(
-        head.starts_with(b"HTTP/1.1 101"),
-        "{}",
-        String::from_utf8_lossy(&head)
-    );
+    assert!(read_head(&mut tls).await?.starts_with("HTTP/1.1 101"));
     tls.write_all(b"ping").await?;
     let mut echo = [0; 4];
     tls.read_exact(&mut echo).await?;
     assert_eq!(&echo, b"ping");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversations_over_a_websocket_are_read_turn_by_turn() -> Result<()> {
+    let w = World::start(true).await?;
+    let connect = async |address: &str| -> Result<_> {
+        let mut request = address.into_client_request()?;
+        let offer = "permessage-deflate; client_max_window_bits".parse()?;
+        request
+            .headers_mut()
+            .insert("sec-websocket-extensions", offer);
+        let stream = tls(&w, "copilot.microsoft.com").await?;
+        Ok(tokio_tungstenite::client_async(request, stream).await?.0)
+    };
+    let send = |text: &str| {
+        let content = json!([{"type": "text", "text": text}]);
+        Message::text(
+            json!({"event": "send", "conversationId": "c1", "content": content}).to_string(),
+        )
+    };
+    let mut chat = connect("wss://copilot.microsoft.com/c/api/chat?api-version=2").await?;
+    chat.send(Message::text(r#"{"event":"setOptions","mode":"chat"}"#))
+        .await?;
+    let long = "Our IBAN is DE89 3704 0044 0532 0130 00. ".repeat(3000);
+    for question in ["Remember the budget meeting", long.as_str()] {
+        chat.send(send(question)).await?;
+        let mut answer = String::new();
+        while let Some(message) = chat.next().await {
+            let event: Value = serde_json::from_str(message?.to_text()?)?;
+            answer.extend(event["text"].as_str());
+            if event["event"] == "done" {
+                break;
+            }
+        }
+        assert_eq!(answer, "Noted, and filed.");
+    }
+    // Both are stored while the connection stays open.
+    w.stored(2).await?;
+    // Signed in with a personal account: counted, not read.
+    let mut own =
+        connect("wss://copilot.microsoft.com/c/api/chat?api-version=2&accessToken=abc").await?;
+    own.send(send("a private matter")).await?;
+    w.stored(3).await?;
+
+    type Row = (String, String, i32, i32, i16, i32, Option<String>);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT service, kind, prompt_chars, response_chars, sensitivity, http_status, conversation_id
+         FROM interactions ORDER BY occurred_at",
+    )
+    .fetch_all(&w.db)
+    .await?;
+    let service = || "microsoft-copilot".to_owned();
+    assert_eq!(rows[0].0, service());
+    assert_eq!(
+        (rows[0].2, rows[0].3, rows[0].4, rows[0].5),
+        (27, 17, 0, 200)
+    );
+    assert!(rows[1].2 > 60_000 && rows[1].4 >= 2, "{:?}", rows[1]);
+    assert!(rows[0].6.is_some() && rows[0].6 == rows[1].6, "one thread");
+    assert_eq!((rows[2].1.as_str(), rows[2].2), ("metadata", 0));
+    let at_rest = w.everything_stored().await?;
+    assert!(!contains(&at_rest, "private matter") && !contains(&at_rest, "accessToken"));
     Ok(())
 }
 
@@ -605,9 +681,13 @@ async fn each_role_sees_only_its_part() -> Result<()> {
         .await?;
     let pages = [
         "/overview",
+        "/reports",
+        "/reports/usage.csv",
         "/teams",
+        "/conversations",
         "/alerts",
         "/exposure",
+        "/rules",
         "/services",
         "/devices",
         "/people",
@@ -615,18 +695,42 @@ async fn each_role_sees_only_its_part() -> Result<()> {
         "/policy",
         "/audit",
     ];
-    let expect: [(Role, &[&str]); 8] = [
-        (Role::Executive, &["/overview"]),
-        (Role::Enablement, &["/overview", "/teams"]),
+    let totals = ["/overview", "/reports", "/reports/usage.csv"];
+    let expect: [(Role, &[&str]); 9] = [
+        (Role::Admin, &pages),
+        (Role::Executive, &totals),
+        (
+            Role::Enablement,
+            &["/overview", "/reports", "/reports/usage.csv", "/teams"],
+        ),
         (Role::Lead, &["/teams"]),
         (
             Role::Security,
-            &["/overview", "/alerts", "/exposure", "/services"],
+            &[
+                "/overview",
+                "/reports",
+                "/reports/usage.csv",
+                "/conversations",
+                "/alerts",
+                "/exposure",
+                "/rules",
+                "/services",
+            ],
         ),
-        (Role::Platform, &["/overview", "/services"]),
         (
-            Role::Admin,
-            &["/services", "/devices", "/people", "/users", "/policy"],
+            Role::Platform,
+            &["/overview", "/reports", "/reports/usage.csv", "/services"],
+        ),
+        (
+            Role::Operator,
+            &[
+                "/services",
+                "/rules",
+                "/devices",
+                "/people",
+                "/users",
+                "/policy",
+            ],
         ),
         (Role::Auditor, &["/audit"]),
         (Role::Employee, &[]),
@@ -668,5 +772,668 @@ async fn each_role_sees_only_its_part() -> Result<()> {
         .send()
         .await?;
     assert_eq!(forged.status(), 403);
+    Ok(())
+}
+
+/// The administrator sees everything, but never without a trace.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_administrator_can_read_everything_and_leaves_a_trace() -> Result<()> {
+    let w = World::start(true).await?;
+    let client = w.client(&w.interception_root);
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let me = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))?;
+    answer(&w, &["Try a different toner."]);
+    send(
+        &client,
+        MESSAGES,
+        ask(json!([{"role":"user","content":"The printer smears every second page"}])),
+    )
+    .await?;
+    answer(&w, &["Ask for two references."]);
+    send(
+        &client,
+        MESSAGES,
+        ask(json!([{"role":"user","content":"How should I check a new supplier?"}])),
+    )
+    .await?;
+    w.stored(2).await?;
+
+    // Matching the account turns "someone on this device" into a person.
+    let (_, page) = admin.get("/people").await?;
+    assert!(page.contains("Accounts to match") && page.contains(&me));
+    let people = "email,name,team\na.karimov@corp.example,Amir Karimov,Finance";
+    let (_, page) = admin.post("/people/import", &[("csv", people)]).await?;
+    assert!(page.contains("1 person"), "{page}");
+    let matched = [
+        ("device_id", w.device_id.as_str()),
+        ("os_user", &me),
+        ("email", "a.karimov@corp.example"),
+    ];
+    assert_eq!(admin.post("/people/accounts", &matched).await?.0, 303);
+    let person: uuid::Uuid = sqlx::query_scalar("SELECT id FROM people WHERE email IS NOT NULL")
+        .fetch_one(&w.db)
+        .await?;
+    let one = format!("/people/{person}");
+
+    // Closed at first: no name, no text, no search.
+    let (_, list) = admin.get("/conversations?q=printer").await?;
+    assert!(list.contains("u_") && !list.contains("Amir") && !list.contains("smears"));
+    let (_, page) = admin.get(&one).await?;
+    assert!(!page.contains("Amir"), "{page}");
+    assert_eq!(admin.get(&format!("{one}/export")).await?.0, 303);
+    // Nor can a link send someone elsewhere after they gave a reason.
+    let (_, page) = admin
+        .post(
+            "/access",
+            &[("reason", "Yearly review 2026"), ("next", "//evil.example")],
+        )
+        .await?;
+    assert!(!page.contains("evil"));
+
+    let (_, list) = admin.get("/conversations?q=printer").await?;
+    assert!(list.contains("Amir Karimov") && list.contains("smears every second page"));
+    assert!(!list.contains("supplier"), "the search found too much");
+    let (_, page) = admin.get(&one).await?;
+    assert!(page.contains("Amir Karimov") && page.contains("How should I check a new supplier?"));
+    let (_, file) = admin.get(&format!("{one}/export")).await?;
+    assert!(file.contains("Try a different toner."), "{file}");
+    let (_, log) = admin.get("/audit?only=access").await?;
+    for action in [
+        "Searched in captured text",
+        "Opened a person's page",
+        "Downloaded a person's data",
+    ] {
+        assert_eq!(log.matches(action).count(), 1, "{action}: {log}");
+    }
+    // Four entries, and the bar that says access is open.
+    assert_eq!(log.matches("Yearly review 2026").count(), 5, "{log}");
+
+    admin.post("/access/close", &[]).await?;
+    let (_, list) = admin.get("/conversations").await?;
+    assert!(!list.contains("Amir"), "still open");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accounts_are_managed_without_handing_out_more_than_one_has() -> Result<()> {
+    let w = World::start(true).await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let operator = w.sign_in(Role::Operator, None).await?;
+    let id = async |email: &str| -> Result<uuid::Uuid> {
+        Ok(sqlx::query_scalar("SELECT id FROM users WHERE email = $1")
+            .bind(email)
+            .fetch_one(&w.db)
+            .await?)
+    };
+    let new = |role: &'static str| [("email", "x@corp.example"), ("role", role), ("team", "")];
+    for role in ["admin", "security", "auditor"] {
+        assert_eq!(operator.post("/users", &new(role)).await?.0, 403, "{role}");
+    }
+    let (status, page) = operator.post("/users", &new("employee")).await?;
+    assert!(status == 200 && page.contains("Account created"));
+    let x = format!("/users/{}", id("x@corp.example").await?);
+    let above = format!("/users/{}", id("admin@corp.example").await?);
+    assert_eq!(
+        operator.post(&format!("{above}/password"), &[]).await?.0,
+        403
+    );
+    let raise = [("role", "security"), ("team", "")];
+    assert_eq!(operator.post(&format!("{x}/role"), &raise).await?.0, 403);
+
+    assert_eq!(admin.post(&format!("{x}/role"), &raise).await?.0, 303);
+    let (_, page) = admin.post(&format!("{x}/password"), &[]).await?;
+    let password = page
+        .split("<pre>")
+        .nth(1)
+        .unwrap()
+        .split('<')
+        .next()
+        .unwrap();
+    let x_console = w.log_in("x@corp.example", password).await?.unwrap();
+    assert_eq!(x_console.get("/alerts").await?.0, 200);
+
+    let change = |current: &'static str, new: &'static str| [("current", current), ("new", new)];
+    assert_eq!(
+        x_console
+            .post("/account", &change("wrong", "a long new password"))
+            .await?
+            .0,
+        422
+    );
+    let short = [("current", password), ("new", "short")];
+    assert_eq!(x_console.post("/account", &short).await?.0, 422);
+    let good = [("current", password), ("new", "a long new password")];
+    assert_eq!(x_console.post("/account", &good).await?.0, 303);
+    assert!(w.log_in("x@corp.example", password).await?.is_none());
+    assert!(
+        w.log_in("x@corp.example", "a long new password")
+            .await?
+            .is_some()
+    );
+
+    assert_eq!(admin.post(&format!("{x}/disable"), &[]).await?.0, 303);
+    assert_eq!(x_console.get("/alerts").await?.0, 303, "still signed in");
+    assert!(
+        w.log_in("x@corp.example", "a long new password")
+            .await?
+            .is_none()
+    );
+    assert_eq!(admin.post(&format!("{x}/enable"), &[]).await?.0, 303);
+    assert!(
+        w.log_in("x@corp.example", "a long new password")
+            .await?
+            .is_some()
+    );
+    // The last administrator cannot lock everyone out.
+    assert_eq!(admin.post(&format!("{above}/disable"), &[]).await?.0, 422);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_first_administrator_needs_the_code_from_the_server() -> Result<()> {
+    let w = World::start(false).await?;
+    let visitor = w.visitor()?;
+    let (_, page) = visitor.get("/login").await?;
+    assert!(page.contains("no administrator yet"), "{page}");
+    let form = |code: &str| {
+        [
+            ("code", code.to_owned()),
+            ("email", "Boss@Corp.example".into()),
+            ("password", "correct horse battery".into()),
+        ]
+    };
+    let post = async |code: &str| -> Result<u16> {
+        let form = form(code);
+        let form: Vec<_> = form.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        Ok(visitor.post("/setup", &form).await?.0)
+    };
+    assert_eq!(visitor.get("/setup?code=guess").await?.0, 422);
+    assert_eq!(post("guess").await?, 422);
+    let code = w.app.setup_code.clone();
+    assert_eq!(visitor.get(&format!("/setup?code={code}")).await?.0, 200);
+    assert_eq!(post(&code).await?, 303);
+    assert_eq!(post(&code).await?, 404, "claimed twice");
+    let boss = w
+        .log_in("boss@corp.example", "correct horse battery")
+        .await?
+        .unwrap();
+    let (_, page) = boss.get("/overview").await?;
+    assert!(page.contains("Finish setting up") && page.contains("Turn recording on"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn own_words_raise_alerts_that_are_sent_without_names_or_text() -> Result<()> {
+    let hook = Hook::start().await?;
+    let w = World::start(true).await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let rule = [
+        ("name", "Project Orion"),
+        ("words", "Project Orion\nпроект орион"),
+        ("category", "internal_strategy"),
+        ("severity", "critical"),
+    ];
+    assert_eq!(admin.post("/rules", &rule).await?.0, 303);
+    assert_eq!(admin.post("/rules", &rule).await?.0, 422, "added twice");
+    let delivery = [
+        ("webhook", hook.url.as_str()),
+        ("alert_severity", "3"),
+        ("weekly", "1"),
+    ];
+    assert_eq!(admin.post("/reports", &delivery).await?.0, 303);
+    let at_rest = w.everything_stored().await?;
+    assert!(
+        !contains(&at_rest, "/hook-secret"),
+        "the webhook is stored openly"
+    );
+
+    let client = w.client(&w.interception_root);
+    answer(&w, &["Fine."]);
+    let prompt = "Когда закончится проект Ориона?";
+    send(
+        &client,
+        MESSAGES,
+        ask(json!([{"role":"user","content":prompt}])),
+    )
+    .await?;
+    w.stored(1).await?;
+    let message = hook.next().await?;
+    assert!(
+        message.starts_with("Critical alert: internal strategy sent to Claude."),
+        "{message}"
+    );
+    assert!(
+        message.contains("u_") && !message.contains("Орион"),
+        "{message}"
+    );
+
+    // A receiver that is down only delays the message.
+    hook.failing.store(true, SeqCst);
+    assert_eq!(admin.post("/reports/test", &[]).await?.0, 303);
+    for _ in 0..100 {
+        let failed: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT FROM outbox WHERE error IS NOT NULL)")
+                .fetch_one(&w.db)
+                .await?;
+        if failed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (_, page) = admin.get("/reports").await?;
+    assert!(
+        page.contains("the webhook answered 500") && !page.contains("<td>/hook-secret"),
+        "{page}"
+    );
+    hook.failing.store(false, SeqCst);
+    sqlx::query("UPDATE outbox SET ready_at = now()")
+        .execute(&w.db)
+        .await?;
+    assert!(hook.next().await?.contains("This is a test"));
+
+    // Summaries are made once per period, however often the server looks.
+    sqlx::query("UPDATE interactions SET occurred_at = occurred_at - interval '7 days'")
+        .execute(&w.db)
+        .await?;
+    for _ in 0..3 {
+        notify::make_summaries(&w.app, chrono::Utc::now()).await?;
+    }
+    let summary = hook.next().await?;
+    assert!(
+        summary.starts_with("AI use, ") && summary.contains("Interactions: 1"),
+        "{summary}"
+    );
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(hook.queue.lock().unwrap().is_empty(), "sent twice");
+    Ok(())
+}
+
+/// Takes one message the way a mail server does. Returns who it was for and
+/// what it said.
+async fn receive_mail(server: &TcpListener) -> Result<(Vec<String>, String)> {
+    let mut stream = BufStream::new(server.accept().await?.0);
+    let (mut to, mut text, mut reading) = (Vec::new(), String::new(), false);
+    stream.write_all(b"220 mail.test\r\n").await?;
+    stream.flush().await?;
+    loop {
+        let mut line = String::new();
+        if stream.read_line(&mut line).await? == 0 {
+            return Ok((to, text));
+        }
+        let command = line.to_uppercase();
+        let reply = match command.trim_end() {
+            "." if reading => {
+                reading = false;
+                "250 taken"
+            }
+            _ if reading => {
+                text += &line;
+                continue;
+            }
+            "DATA" => {
+                reading = true;
+                "354 go on"
+            }
+            "QUIT" => "221 bye",
+            c => {
+                to.extend(c.strip_prefix("RCPT TO:").map(str::to_owned));
+                "250 mail.test"
+            }
+        };
+        stream.write_all(reply.as_bytes()).await?;
+        stream.write_all(b"\r\n").await?;
+        stream.flush().await?;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn messages_also_go_out_by_email() -> Result<()> {
+    let mail = TcpListener::bind("127.0.0.1:0").await?;
+    let port = mail.local_addr()?.port();
+    let w = World::start_with(true, ([127, 0, 0, 1], 0).into(), |config| {
+        config.smtp = Some(Smtp {
+            host: "127.0.0.1".into(),
+            port: Some(port),
+            security: Security::None,
+            from: "Saiph <saiph@corp.example>".into(),
+            user: None,
+            password: None,
+        });
+    })
+    .await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let to = [
+        ("emails", "soc@corp.example, boss@corp.example"),
+        ("alert_severity", "3"),
+    ];
+    assert_eq!(admin.post("/reports", &to).await?.0, 303);
+    assert_eq!(admin.post("/reports/test", &[]).await?.0, 303);
+    let (to, text) = tokio::time::timeout(Duration::from_secs(20), receive_mail(&mail)).await??;
+    assert_eq!(to.len(), 2, "{to:?}");
+    assert!(
+        text.contains("From: ") && text.contains("saiph@corp.example"),
+        "{text}"
+    );
+    assert!(text.contains("This is a test"), "{text}");
+    Ok(())
+}
+
+/// Receives webhooks and remembers their text.
+struct Hook {
+    url: String,
+    queue: Arc<std::sync::Mutex<Vec<String>>>,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Hook {
+    async fn start() -> Result<Self> {
+        let queue: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+        let failing: Arc<std::sync::atomic::AtomicBool> = Arc::default();
+        let (q, f) = (queue.clone(), failing.clone());
+        let router = axum::Router::new().route(
+            "/hook-secret",
+            axum::routing::post(async move |axum::Json(body): axum::Json<Value>| {
+                if f.load(SeqCst) {
+                    return axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+                }
+                q.lock()
+                    .unwrap()
+                    .push(body["text"].as_str().unwrap().to_owned());
+                axum::http::StatusCode::OK
+            }),
+        );
+        let url = format!("{}/hook-secret", serve_http(router).await?);
+        Ok(Self {
+            url,
+            queue,
+            failing,
+        })
+    }
+
+    async fn next(&self) -> Result<String> {
+        for _ in 0..150 {
+            if let Some(m) = self.queue.lock().unwrap().pop() {
+                return Ok(m);
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::bail!("no message arrived")
+    }
+}
+
+async fn serve_http(router: axum::Router) -> Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    Ok(url)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_language_model_refines_labels_and_may_fail() -> Result<()> {
+    let calls: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let seen = calls.clone();
+    let router = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(async move |axum::Json(body): axum::Json<Value>| {
+            seen.lock().unwrap().push(body.clone());
+            let text = body["messages"][1]["content"].as_str().unwrap();
+            if text.contains("break") {
+                return axum::Json(json!({"error": "overloaded"}));
+            }
+            let labels = json!({"topic": "legal", "intent": "review", "sensitivity": "high", "data": ["contract"]});
+            axum::Json(json!({"choices": [{"message": {"content": format!("```json\n{labels}\n```")}}]}))
+        }),
+    );
+    let url = format!("{}/v1", serve_http(router).await?);
+    let w = World::start_with(true, ([127, 0, 0, 1], 0).into(), |c| {
+        c.classifier = Some(saiph_server::config::Model {
+            url,
+            model: "small".into(),
+            api_key: None,
+        });
+    })
+    .await?;
+    let client = w.client(&w.interception_root);
+    let secret = format!("AKIA{}", "IOSFODNN7EXAMPLE");
+    let prompts = [
+        format!("Is the wording on page four too generous to them? {secret}"),
+        "Please break this apart for me".into(),
+    ];
+    for (n, prompt) in prompts.iter().enumerate() {
+        answer(&w, &["Yes."]);
+        send(
+            &client,
+            MESSAGES,
+            ask(json!([{"role":"user","content":prompt}])),
+        )
+        .await?;
+        w.stored(n as i64 + 1).await?;
+    }
+    let rows: Vec<(String, i16)> =
+        sqlx::query_as("SELECT topic, sensitivity FROM interactions ORDER BY occurred_at")
+            .fetch_all(&w.db)
+            .await?;
+    assert_eq!(rows[0], ("legal".into(), 3), "a key stays critical");
+    assert_eq!(rows[1].1, 0, "keywords took over");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(
+        !calls[0].to_string().contains(&secret),
+        "the model saw a secret"
+    );
+    Ok(())
+}
+
+/// A stand-in for the company's sign-in service.
+#[tokio::test(flavor = "multi_thread")]
+async fn people_sign_in_with_their_company_account() -> Result<()> {
+    use axum::{Json, extract::Form, routing};
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use std::collections::HashMap;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let issuer = format!("http://{}", listener.local_addr()?);
+    let (iss, iss2) = (issuer.clone(), issuer.clone());
+    // What the person at the provider is called, and the nonce to repeat.
+    let who: Arc<std::sync::Mutex<(String, String)>> = Arc::default();
+    let who2 = who.clone();
+    let router = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            routing::get(async move || {
+                Json(json!({"issuer": iss, "authorization_endpoint": format!("{iss}/authorize"),
+                            "token_endpoint": format!("{iss}/token")}))
+            }),
+        )
+        .route(
+            "/token",
+            routing::post(async move |Form(f): Form<HashMap<String, String>>| {
+                assert_eq!((f["client_secret"].as_str(), f["code"].as_str()), ("hush", "abc"));
+                assert!(f["code_verifier"].len() >= 43);
+                let (email, nonce) = who2.lock().unwrap().clone();
+                let exp = chrono::Utc::now().timestamp() + 60;
+                let claims = json!({"iss": iss2, "aud": "saiph", "exp": exp, "nonce": nonce, "email": email});
+                let token = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(claims.to_string()));
+                Json(json!({"id_token": token}))
+            }),
+        );
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let w = World::start_with(true, ([127, 0, 0, 1], 0).into(), |c| {
+        c.public_url = Some("https://saiph.example".into());
+        c.sso = Some(saiph_server::config::Sso {
+            name: "Corp ID".into(),
+            issuer,
+            client_id: "saiph".into(),
+            client_secret: "hush".into(),
+        });
+    })
+    .await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    admin
+        .post(
+            "/people/import",
+            &[("csv", "known@corp.example,Known Person,Finance")],
+        )
+        .await?;
+    let (_, page) = w.visitor()?.get("/login").await?;
+    assert!(page.contains("Sign in with Corp ID"));
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    for (email, status, says) in [
+        ("Known@corp.example", 200, "Continue to Saiph"),
+        ("stranger@corp.example", 401, "not in the directory"),
+    ] {
+        let start = http.get(format!("{}/sso", w.console)).send().await?;
+        let cookie = start.headers()["set-cookie"]
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let sent_to = url::Url::parse(start.headers()["location"].to_str()?)?;
+        let query: HashMap<_, _> = sent_to.query_pairs().into_owned().collect();
+        assert_eq!(query["redirect_uri"], "https://saiph.example/sso/callback");
+        *who.lock().unwrap() = (email.into(), query["nonce"].clone());
+        let back = |state: &str| {
+            http.get(format!("{}/sso/callback?code=abc&state={state}", w.console))
+                .header("cookie", &cookie)
+        };
+        assert_eq!(back("forged").send().await?.status(), 401);
+        let end = back(&query["state"]).send().await?;
+        assert_eq!(end.status(), status, "{email}");
+        let session = end.headers().get("set-cookie").cloned();
+        assert!(end.text().await?.contains(says), "{email}");
+        if status == 200 {
+            let cookie = session
+                .unwrap()
+                .to_str()?
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned();
+            let me = http
+                .get(format!("{}/me", w.console))
+                .header("cookie", cookie)
+                .send()
+                .await?;
+            assert!(me.text().await?.contains("known<wbr>@corp.example"));
+        }
+    }
+    let roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT email, role FROM users WHERE email LIKE '%n@corp%' AND role <> 'admin'",
+    )
+    .fetch_all(&w.db)
+    .await?;
+    assert_eq!(roles, [("known@corp.example".into(), "employee".into())]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn devices_get_a_package_only_with_a_valid_token() -> Result<()> {
+    let w = World::start(true).await?;
+    let admin = w.sign_in(Role::Admin, None).await?;
+    let form = [("label", "Laptops"), ("uses", "1"), ("days", "7")];
+    let (_, page) = admin.post("/devices", &form).await?;
+    assert!(page.contains("no agent for Linux"), "{page}");
+    for (platform, name) in [
+        ("linux-x86_64", "saiph-agent"),
+        ("windows-x86_64", "saiph-agent.exe"),
+    ] {
+        let dir = w.dir.0.join("agents").join(platform);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::write(dir.join(name), b"the program")?;
+    }
+    let (_, page) = admin.post("/devices", &form).await?;
+    let token = page
+        .split("/enroll/")
+        .nth(1)
+        .and_then(|t| t.split('/').next())
+        .unwrap()
+        .to_owned();
+    assert!(
+        page.contains("--pinnedpubkey &quot;sha256//") && page.contains("Expand-Archive"),
+        "{page}"
+    );
+
+    // The way a device fetches it: curl knows the gateway by its key alone.
+    let address = w.gateway.clone();
+    let pin = w.app.keys.gateway_pin()?;
+    let curl = async |url: String, pin: &str| {
+        tokio::process::Command::new("curl")
+            .args(["-fsSk", "--pinnedpubkey", pin, &url])
+            .output()
+            .await
+    };
+    let got = curl(format!("{address}/enroll/{token}/linux.tar.gz"), &pin).await?;
+    assert!(
+        got.status.success(),
+        "{}",
+        String::from_utf8_lossy(&got.stderr)
+    );
+    let mut names = Vec::new();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(&got.stdout[..]));
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let name = entry.path()?.display().to_string();
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut entry, &mut text)?;
+        if name.ends_with("agent.toml") {
+            assert!(
+                contains(&text, "https://localhost:"),
+                "{}",
+                String::from_utf8_lossy(&text)
+            );
+        }
+        names.push(name);
+    }
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "agent.toml",
+            "ca-environment.sh",
+            "enroll-token",
+            "gateway-ca.pem",
+            "install.sh",
+            "redirect.nft",
+            "saiph-agent",
+            "saiph-agent.service",
+            "uninstall.sh"
+        ]
+        .map(|n| format!("saiph-agent/{n}"))
+    );
+    let other = "sha256//AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    assert!(
+        !curl(format!("{address}/enroll/{token}/linux.tar.gz"), other)
+            .await?
+            .status
+            .success()
+    );
+    assert!(
+        !curl(format!("{address}/enroll/saiph-guess/linux.tar.gz"), &pin)
+            .await?
+            .status
+            .success()
+    );
+
+    let package = [("token", token.as_str()), ("platform", "windows.zip")];
+    let zip = admin.post_bytes("/devices/package", &package).await?;
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
+    assert!(zip.by_name("saiph-agent/install.ps1").is_ok());
+    let mut gateway = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("saiph-agent/gateway.txt")?, &mut gateway)?;
+    assert!(gateway.starts_with("https://localhost:"));
+
+    sqlx::query("UPDATE enroll_tokens SET uses = max_uses")
+        .execute(&w.db)
+        .await?;
+    assert!(
+        !curl(format!("{address}/enroll/{token}/linux.tar.gz"), &pin)
+            .await?
+            .status
+            .success()
+    );
+    assert_eq!(admin.post("/devices/package", &package).await?.0, 422);
     Ok(())
 }

@@ -24,4 +24,14 @@ serde_json.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
 tokio.workspace = true
 tokio-rustls.workspace = true
+tokio-tungstenite = "0.29"
 uuid.workspace = true
+
+[dev-dependencies]
+axum = "0.8"
+base64.workspace = true
+chrono.workspace = true
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+url.workspace = true
+zip = { version = "7", default-features = false, features = ["deflate"] }

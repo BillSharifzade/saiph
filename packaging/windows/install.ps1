@@ -1,16 +1,25 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Installs the Saiph agent as a Windows service. Meant to be run by Intune,
-  SCCM or a GPO startup script, with a signed saiph-agent.exe beside it.
+  Installs the Saiph agent as a Windows service, or updates it. Run it from
+  the unpacked folder that the console offers, by hand or with Intune, SCCM or
+  a GPO startup script.
 .PARAMETER Gateway
-  Address of the ingestion gateway, such as https://saiph-gateway.example.com:8443
+  Address of the ingestion gateway. Read from gateway.txt if omitted.
 .PARAMETER Token
-  Enrollment token from the console.
+  Enrollment token. Read from the file enroll-token if omitted.
+.PARAMETER CommandLineTools
+  Also send command-line programs through the agent, by setting HTTPS_PROXY
+  for the whole computer. Unlike browsers, they stop working when the agent
+  is stopped.
+.PARAMETER RequireSignature
+  Refuse a saiph-agent.exe without a valid signature.
 #>
 param(
-    [Parameter(Mandatory)] [string] $Gateway,
-    [Parameter(Mandatory)] [string] $Token
+    [string] $Gateway,
+    [string] $Token,
+    [switch] $CommandLineTools,
+    [switch] $RequireSignature
 )
 $ErrorActionPreference = 'Stop'
 $program = Join-Path $env:ProgramFiles 'Saiph'
@@ -18,13 +27,16 @@ $data = Join-Path $env:ProgramData 'Saiph'
 $exe = Join-Path $program 'saiph-agent.exe'
 $service = 'SaiphAgent'
 $account = "NT SERVICE\$service"
+if (-not $Gateway) { $Gateway = (Get-Content -Raw "$PSScriptRoot\gateway.txt").Trim() }
 
 if ((Get-AuthenticodeSignature "$PSScriptRoot\saiph-agent.exe").Status -ne 'Valid') {
-    throw 'saiph-agent.exe has no valid signature.'
+    if ($RequireSignature) { throw 'saiph-agent.exe has no valid signature.' }
+    Write-Warning 'saiph-agent.exe is not signed. Security software may block it; sign it before a wide rollout.'
 }
 if (Get-Service $service -ErrorAction SilentlyContinue) { Stop-Service $service }
 New-Item -ItemType Directory -Force $program, $data, "$data\state" | Out-Null
 Copy-Item "$PSScriptRoot\saiph-agent.exe" $exe -Force
+Copy-Item "$PSScriptRoot\uninstall.ps1" $program -Force
 Copy-Item "$PSScriptRoot\gateway-ca.pem" $data -Force
 
 # A literal string, because Windows paths contain backslashes.
@@ -41,17 +53,31 @@ sc.exe config $service obj= $account | Out-Null
 sc.exe failure $service reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
 sc.exe failureflag $service 1 | Out-Null
 
+# An update keeps the identity this device already has. Enrolling before the
+# permissions are set lets the administrator write the state.
+if (-not (Test-Path "$data\state\device.json")) {
+    if (-not $Token) { $Token = (Get-Content -Raw "$PSScriptRoot\enroll-token").Trim() }
+    $env:SAIPH_ENROLL_TOKEN = $Token
+    & $exe enroll
+    $code = $LASTEXITCODE
+    Remove-Item Env:SAIPH_ENROLL_TOKEN
+    if ($code -ne 0) { throw "Enrollment failed. Can this computer reach $Gateway? The token may also have expired." }
+}
+
 # Users may read the status file, but not the state. Built-in groups are given
 # by SID, because their names are translated on localized Windows.
 icacls $data /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${account}:(OI)(CI)M" '*S-1-5-32-545:(OI)(RX)' | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Setting permissions on $data failed." }
 icacls "$data\state" /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${account}:(OI)(CI)M" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "Setting permissions on $data\state failed." }
 
-$env:SAIPH_ENROLL_TOKEN = $Token
-& $exe enroll
-if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed.' }
-Remove-Item Env:SAIPH_ENROLL_TOKEN
-
-Import-Certificate "$data\state\interception-root.pem" -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+# Edge, Chrome and most programs use this store. Firefox is told to.
+$root = Join-Path $program 'interception-root.pem'
+Copy-Item "$data\state\interception-root.pem" $root -Force
+Import-Certificate $root -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+$firefox = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Certificates'
+if (-not (Test-Path $firefox)) { New-Item -Force $firefox | Out-Null }
+Set-ItemProperty $firefox ImportEnterpriseRoots 1 -Type DWord
 
 # The PAC file sends only catalogued AI hosts to the agent and falls back to a
 # direct connection when it does not answer.
@@ -61,4 +87,12 @@ if (-not (Test-Path $policy)) { New-Item -Force $policy | Out-Null }
 Set-ItemProperty $policy ProxySettingsPerUser 0 -Type DWord
 Set-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings' AutoConfigURL 'http://127.0.0.1:8877/proxy.pac'
 
+[Environment]::SetEnvironmentVariable('NODE_EXTRA_CA_CERTS', $root, 'Machine')
+if ($CommandLineTools) {
+    [Environment]::SetEnvironmentVariable('HTTPS_PROXY', 'http://127.0.0.1:8877', 'Machine')
+    [Environment]::SetEnvironmentVariable('NO_PROXY', 'localhost,127.0.0.1,::1', 'Machine')
+}
+
 Start-Service $service
+Write-Host 'Installed. Programs that are open need a restart.'
+Write-Host "See what is recorded with: & '$exe' status"

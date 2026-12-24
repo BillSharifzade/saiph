@@ -12,58 +12,103 @@ counsel and, where they exist, employee representatives:
 - **Scope.** Company-managed devices only. Do not enroll personal ones.
 - **Cross-border storage.** Decide where the database and text store live.
 - **Who holds which role.** Administrator, security and auditor should be three
-  different people. The console flags unusual access but cannot prevent collusion.
+  different people. The console flags unusual access but cannot prevent
+  collusion. Where an administrator must not see usage at all, give them the
+  role *Operator* and keep *Administrator* for emergencies.
 
 ## Backend
 
-1. Create the `saiph-server` user, a database it owns, and
-   `/etc/saiph/server.toml` from `packaging/server.toml`.
-2. As that user, `saiph-server init`. It creates the keys, once.
-3. Back up the key directory now, offline (see [Keys](#keys)).
-4. `saiph-server create-user you@example.com --role admin` prints a password.
-   Create the security and auditor accounts from the console.
-5. Start `packaging/linux/saiph-server.service`.
-6. Put a TLS-terminating proxy in front of the console port and keep the `Host`
-   header. Sign-in needs HTTPS (or `localhost`). Expose the console only on the
-   internal network. The gateway port, 8443, does its own mutual TLS: pass it
-   through as plain TCP.
+### With Docker
 
-For S3 or MinIO, set `content_store = "s3://bucket/prefix"` and the usual
-`AWS_*` variables, with `AWS_ENDPOINT` for MinIO. Text is encrypted before it is
-stored there. Turn bucket versioning off, or deletion will not delete.
+```sh
+scripts/up.sh saiph.example.com
+```
+
+This needs Docker with Compose, about 6 GB of disk while building, and a name that people and
+devices reach the server by. It builds the server and the agents, starts them
+with PostgreSQL and an HTTPS proxy, and prints a link for creating the
+administrator. The link works once. Without a name it runs on this computer
+only, at `http://localhost:8080`.
+
+| Port | For | Open it to |
+|---|---|---|
+| 443, 80 | The console | The internal network |
+| 8443 | Devices, over mutual TLS | Wherever the devices are. Do not put a proxy in front that ends TLS |
+
+If the name is public, the console gets a trusted certificate by itself.
+Otherwise browsers warn about it; `packaging/docker/Caddyfile` says how to use a
+certificate of your own.
+
+Settings are in `packaging/docker/server.toml`, passwords in `.env`. After a
+change: `docker compose up -d --force-recreate server`. To update: `git pull &&
+scripts/up.sh`.
+
+Back up the keys now, offline (see [Keys](#keys)):
+
+```sh
+docker compose cp server:/var/lib/saiph-server/keys ./saiph-keys
+```
+
+### Without Docker
+
+1. Create the `saiph-server` user, a PostgreSQL database it owns, and
+   `/etc/saiph/server.toml` from `packaging/server.toml`.
+2. As that user, `saiph-server init`. It creates the keys, once. Back them up.
+3. Put the agent programs into `/usr/share/saiph/agents/linux-x86_64/saiph-agent`
+   and `/usr/share/saiph/agents/windows-x86_64/saiph-agent.exe`. The `Dockerfile`
+   shows how to build and extract them.
+4. Start `packaging/linux/saiph-server.service`. Its log has the link for
+   creating the administrator.
+5. Put an HTTPS proxy in front of the console port and keep the `Host` header.
+   Sign-in needs HTTPS (or `localhost`).
+
+### Text in S3 or MinIO
+
+Set `content_store = "s3://bucket/prefix"` and the usual `AWS_*` variables, with
+`AWS_ENDPOINT` for MinIO. Text is encrypted before it is stored there. Turn
+bucket versioning off, or deletion will not delete.
+
+### Company sign-in
+
+Register an application at the identity provider (Microsoft Entra, Google,
+Okta, Keycloak or any other with OpenID Connect), allow the address
+`https://saiph.example.com/sso/callback`, and fill in `[sso]`. Console accounts
+are matched by email. Anyone else who is in the directory gets an employee
+account, which shows only their own data.
+
+### Alerts and summaries
+
+Under *Reports*, set a webhook (Slack, Mattermost, Google Chat), email
+addresses, or both. Email needs `[smtp]`. Messages name pseudonyms and kinds of
+data, never people or text.
+
+### Topics by a language model
+
+Topics come from word lists unless `[classifier]` names a model with an
+OpenAI-compatible address. It receives redacted prompts. Prefer one that runs
+inside the company, such as vLLM or Ollama. If it fails, the word lists take
+over.
 
 ## Devices
 
-Create an enrollment token under *Devices*. It is limited by count and time.
+*Devices → Add devices* gives one command for Linux and one for Windows. Each
+works for as many devices and days as you choose. For Intune, SCCM, Ansible or
+an image, download the same package as a file and run its installer as root or
+Administrator. Running it again updates the agent and keeps its identity.
 
-**Linux.** Install `saiph-agent`, `gateway-ca.pem` from the backend's key
-directory, and the files in `packaging/linux`:
+**Linux.** x86_64 with systemd and glibc 2.28 or newer: Debian 10, Ubuntu
+20.04, RHEL 8, Fedora, Arch, openSUSE. `install.sh` adds the service, the
+firewall redirect, the inspection certificate, and policies for Chrome,
+Chromium, Edge, Brave and Firefox. Browsers from Flatpak do not read these.
 
-| File | To |
-|---|---|
-| `saiph-agent.service` | `/usr/lib/systemd/system/` |
-| `redirect.nft` | `/usr/share/saiph/` |
-| `sysusers.conf`, `tmpfiles.conf` | `/usr/lib/sysusers.d/saiph.conf`, `/usr/lib/tmpfiles.d/saiph.conf` |
-| `agent.toml` | `/etc/saiph/` |
-| `ca-environment.sh` | `/etc/profile.d/saiph-ca.sh` |
+**Windows.** Windows 10 or Server 2019 and newer. `install.ps1` adds the
+service, the inspection certificate and a proxy script that sends only the
+catalogued AI services through the agent. Command-line tools are left out unless
+you add `-CommandLineTools`. Sign `saiph-agent.exe` before a wide rollout, or
+security software may stop it.
 
-Run `SAIPH_ENROLL_TOKEN=… saiph-agent enroll` as the `saiph` user, add
-`/var/lib/saiph/interception-root.pem` to the system trust store
-(`update-ca-certificates` or `update-ca-trust`), then enable the service.
-
-**Windows.** Sign `saiph-agent.exe`, put `gateway-ca.pem` and
-`packaging/windows/install.ps1` beside it and run the script elevated, with
-`-Gateway` and `-Token`. Neither has been run on a real Windows machine yet:
-start with one test device. Build on Windows with `cargo build --release -p
-saiph-agent`.
-
-**Browsers.** Set these by group policy, or capture will have gaps:
-
-- Disable Encrypted Client Hello. With it, transparent mode sees no host name
-  and passes the connection through.
-- Disable QUIC where the firewall rule is not used, as on Windows.
-- Firefox: `security.enterprise_roots.enabled`, so that it uses the system's
-  trust store.
+**Removing it.** `/usr/share/saiph/uninstall.sh`, or `uninstall.ps1` in
+`C:\Program Files\Saiph`. Then *Revoke* the device in the console.
 
 ## Going live
 
@@ -73,10 +118,13 @@ saiph-agent`.
    approved. Stop the ones you do not want to record.
 3. *People*: import the directory as CSV. OS accounts are matched to people by
    the part of the email before `@`; match the rest by hand.
-4. Turn recording on for a pilot group: enroll only their devices.
-5. **Check each parser against real use** (*AI services*, "Read correctly")
-   before relying on any number. The bundled mappings were written from known
-   formats, not recorded traffic.
+4. *Detection rules*: add names of projects, customers and products that should
+   raise an alert.
+5. Turn recording on for a pilot group: enroll only their devices.
+6. **Check each service against real use** (*AI services*, "Read correctly")
+   before relying on any number. Most mappings were written from known formats,
+   not recorded traffic, and services change without notice. Those marked
+   *Provisional* are a best guess.
 
 ## Keys
 
@@ -95,15 +143,8 @@ They are plain files readable by the service user. Keep the disk encrypted. A
 hardware module or key service is not supported yet; `keys.rs` is the one place
 that reads them.
 
-Device certificates renew by themselves. The gateway's own lasts 825 days.
-Renew it in the key directory, then restart the server:
-
-```sh
-openssl req -new -key gateway.key -subj "/O=Saiph/CN=Saiph gateway" -out gateway.csr
-printf 'subjectAltName=DNS:saiph-gateway.example.com\nextendedKeyUsage=serverAuth\n' > gateway.ext
-openssl x509 -req -in gateway.csr -CA gateway-ca.pem -CAkey gateway-ca.key \
-  -days 825 -extfile gateway.ext -out gateway.pem
-```
+Device certificates renew by themselves, and the gateway's own is made anew at
+each start.
 
 ## Watching it
 
@@ -123,8 +164,13 @@ notice that the newest entries were removed.
 Back up PostgreSQL and the text store, and expire the backups within the
 retention period. Otherwise deleted data lives on in them.
 
+With Docker: `docker compose exec db pg_dump -U saiph saiph` and the volume
+`saiph_data`, which holds both the keys and the text.
+
 ## If something breaks
 
+- **Nobody can sign in.** `saiph-server reset-password you@example.com` prints a
+  new password. With Docker, put `docker compose exec server` in front.
 - **An app fails behind the agent.** `saiph-agent status` shows whether its host
   is intercepted. Command-line tools often need the variables from
   `ca-environment.sh`. Pinned apps recover after two failed attempts.

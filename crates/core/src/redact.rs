@@ -435,6 +435,17 @@ pub fn findings<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<Finding> {
         .collect()
 }
 
+/// The rules this version knows, for showing to administrators.
+pub fn rules() -> Vec<(&'static str, Severity)> {
+    let mut all: Vec<(&str, Severity)> = Vec::new();
+    for d in DETECTORS {
+        if !all.iter().any(|a| a.0 == d.rule) {
+            all.push((d.rule, d.severity));
+        }
+    }
+    all
+}
+
 fn severity_of(rule: &str) -> Severity {
     DETECTORS
         .iter()

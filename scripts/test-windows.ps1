@@ -1,0 +1,117 @@
+#Requires -RunAsAdministrator
+# Installs the agent the way the console tells an administrator to, uses an AI
+# service through it, and removes it. It changes the computer it runs on, so
+# use a throwaway one. Needs PostgreSQL and the two built programs.
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path $PSScriptRoot
+$work = Join-Path $env:TEMP 'saiph-test'
+Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force "$work\agents\windows-x86_64" | Out-Null
+Set-Location $work
+function Check($what, $ok) { if ($ok) { Write-Host "ok: $what" } else { throw "FAILED: $what" } }
+function Wait-For($what, [scriptblock] $probe) {
+    foreach ($i in 1..60) {
+        try { if (& $probe) { Write-Host "ok: $what"; return } } catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    throw "FAILED: $what"
+}
+# Windows PowerShell turns what native programs write to stderr into errors.
+function Native([scriptblock] $run) {
+    $ErrorActionPreference = 'Continue'
+    $out = & $run 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "exit code ${LASTEXITCODE}: $($out -join "`n")" }
+    $out
+}
+
+# The backend, with a throwaway database.
+$pg = if ($env:PGBIN) { $env:PGBIN } else { (Get-ChildItem 'C:\Program Files\PostgreSQL\*\bin' | Select-Object -Last 1).FullName }
+Native { & "$pg\initdb.exe" -U saiph -A trust --no-sync -E UTF8 --locale=C -D "$work\pg" } | Out-Null
+# pg_ctl drops administrator rights, without which PostgreSQL refuses to start.
+Start-Process "$pg\pg_ctl.exe" -ArgumentList "-D `"$work\pg`" -o `"-p 54329`" -l `"$work\pg.log`" -w start" -NoNewWindow -Wait
+Copy-Item "$repo\target\release\saiph-agent.exe" "$work\agents\windows-x86_64\"
+@"
+database_url = 'postgres://saiph@127.0.0.1:54329/postgres'
+key_dir = '$work\keys'
+content_store = 'file:///$($work.Replace('\', '/'))/content'
+create_keys = true
+public_url = 'http://localhost:8080'
+gateway_names = ['localhost']
+gateway_listen = '127.0.0.1:8443'
+console_listen = '127.0.0.1:8080'
+agent_dir = '$work\agents'
+"@ | Set-Content -Encoding ascii server.toml
+New-Item -ItemType Directory content | Out-Null
+$server = "$repo\target\debug\saiph-server.exe"
+$backend = Start-Process $server '--config server.toml serve' -PassThru -NoNewWindow -RedirectStandardOutput server.log -RedirectStandardError server.err
+try {
+    Wait-For 'the backend answers' { (Invoke-WebRequest -UseBasicParsing http://localhost:8080/healthz).StatusCode -eq 200 }
+
+    # The first administrator, through the link in the log.
+    $code = ([regex] 'setup\?code=([0-9a-f]+)').Match((Get-Content -Raw server.log)).Groups[1].Value
+    $origin = @{ Origin = 'http://localhost:8080' }
+    $form = @{ code = $code; email = 'admin@corp.example'; password = 'correct horse battery staple' }
+    Invoke-WebRequest -UseBasicParsing http://localhost:8080/setup -Method Post -Body $form -Headers $origin -SessionVariable console | Out-Null
+    # Browsers send secure cookies to localhost without TLS; PowerShell does not.
+    foreach ($cookie in $console.Cookies.GetCookies('https://localhost:8080')) { $cookie.Secure = $false }
+    function Post($path, $body) { (Invoke-WebRequest -UseBasicParsing "http://localhost:8080$path" -Method Post -Body $body -Headers $origin -WebSession $console).Content }
+    Post '/policy' @{ notice_reference = 'AUP-1'; notice_url = ''; effective_from = '2026-01-01'; dpia_reference = 'DPIA-1'; capture_enabled = '1'; parse_at = 'backend'; when_full = 'drop_oldest'; raw_days = '30'; event_days = '365'; min_cohort = '5'; note = 'Go live' } | Out-Null
+
+    # Exactly the command that the console shows.
+    $page = [Net.WebUtility]::HtmlDecode((Post '/devices' @{ label = 'test'; uses = '1'; days = '1' }))
+    $command = ([regex] 'curl\.exe [^<]*install\.ps1').Match($page).Value
+    Check 'the console shows an install command' $command
+    Write-Host $command
+    Set-Content -Encoding ascii install-command.ps1 $command
+    Native { powershell -NoProfile -ExecutionPolicy Bypass -File install-command.ps1 } | Write-Host
+    $exe = "$env:ProgramFiles\Saiph\saiph-agent.exe"
+
+    Check 'the service runs' ((Get-Service SaiphAgent).Status -eq 'Running')
+    Check 'under its own account' ((Get-CimInstance Win32_Service -Filter "Name='SaiphAgent'").StartName -eq 'NT SERVICE\SaiphAgent')
+    Wait-For 'the policy arrived' { (Native { & $exe status }) -match 'AUP-1' }
+    Native { & $exe status } | Write-Host
+    $acl = (Get-Acl "$env:ProgramData\Saiph\state").Access | Where-Object { $_.IdentityReference -match 'Users|Everyone' }
+    Check 'ordinary users cannot read the state' (-not $acl)
+    $pac = (Invoke-WebRequest -UseBasicParsing http://127.0.0.1:8877/proxy.pac).Content
+    if ($pac -is [byte[]]) { $pac = [Text.Encoding]::UTF8.GetString($pac) }
+    Check 'the proxy script names the services' ($pac -match 'api\.anthropic\.com')
+
+    # Windows programs find the agent by themselves, through the proxy script,
+    # and accept its certificate, because it is in the system's store.
+    $ask = {
+        $request = [Net.HttpWebRequest]::Create('https://api.anthropic.com/v1/messages')
+        $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.UserAgent = 'Mozilla/5.0 (Windows NT 10.0) Chrome/140.0'
+        $request.Proxy = New-Object Net.WebProxy 'http://127.0.0.1:8877'
+        $body = [Text.Encoding]::UTF8.GetBytes('{"model":"claude-haiku-5-5","max_tokens":5,"messages":[{"role":"user","content":"installation test"}]}')
+        $request.GetRequestStream().Write($body, 0, $body.Length)
+        try { $response = $request.GetResponse() } catch [Net.WebException] { $response = $_.Exception.Response }
+        if (-not $response) { throw 'no answer' }
+        "$([int] $response.StatusCode) $($request.ServicePoint.Certificate.Issuer)"
+    }
+    # Without a key the service answers 401. Asking it is what counts here.
+    $answer = & $ask
+    Write-Host $answer
+    Check 'the request reached the service through the agent' ($answer -match '^401 .*Saiph')
+    $sql = { param($q) Native { & "$pg\psql.exe" -h 127.0.0.1 -p 54329 -U saiph -d postgres -Atc $q } }
+    Wait-For 'it was recorded' { (& $sql 'SELECT service, prompt_chars, http_status FROM interactions') -eq 'claude|17|401' }
+    $who = & $sql 'SELECT os_user FROM accounts'
+    Check "it was attributed to $who" ($who -match [regex]::Escape($env:USERNAME))
+
+    # An update keeps the identity.
+    $before = Get-Content -Raw "$env:ProgramData\Saiph\state\device.json"
+    Native { powershell -NoProfile -ExecutionPolicy Bypass -File .\saiph-agent\install.ps1 } | Out-Null
+    Check 'an update keeps the identity' ((Get-Content -Raw "$env:ProgramData\Saiph\state\device.json") -eq $before)
+
+    Native { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Saiph\uninstall.ps1" } | Write-Host
+    Wait-For 'the service is gone' { -not (Get-Service SaiphAgent -ErrorAction SilentlyContinue) }
+    Check 'the files are gone' (-not (Test-Path "$env:ProgramFiles\Saiph") -and -not (Test-Path "$env:ProgramData\Saiph"))
+    Check 'the certificate is gone' (-not (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -Match 'Saiph'))
+    Check 'the proxy setting is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings').AutoConfigURL)
+    Write-Host 'Windows works.'
+} catch {
+    Get-Content server.log, server.err -Tail 30 -ErrorAction SilentlyContinue
+    throw
+} finally {
+    Stop-Process $backend -ErrorAction SilentlyContinue
+    Start-Process "$pg\pg_ctl.exe" -ArgumentList "-D `"$work\pg`" -m immediate stop" -NoNewWindow -Wait
+}

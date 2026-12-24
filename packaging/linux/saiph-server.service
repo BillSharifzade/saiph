@@ -8,6 +8,7 @@ User=saiph-server
 ExecStart=/usr/bin/saiph-server serve
 Restart=always
 RestartSec=5
+EnvironmentFile=-/etc/saiph/server.env
 StateDirectory=saiph-server
 StateDirectoryMode=0700
 NoNewPrivileges=yes

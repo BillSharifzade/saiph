@@ -4,11 +4,19 @@
 use super::sse;
 use crate::catalog::Turns;
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt::Write};
 
 /// Keys that usually hold what the person typed, best first.
 const PROMPT_KEYS: &[&str] = &[
-    "prompt", "query", "question", "message", "input", "text", "content", "q",
+    "prompt",
+    "query",
+    "query_str",
+    "question",
+    "message",
+    "input",
+    "text",
+    "content",
+    "q",
 ];
 
 /// Most chat APIs imitate one of these shapes, so try them before guessing.
@@ -67,9 +75,21 @@ pub fn prompt(request: &Value) -> Option<String> {
     best(all.iter().filter(named).collect()).or_else(|| best(all.iter().collect()))
 }
 
+/// Whether a message holds something a person may have typed. Stricter than
+/// [`prompt`], because most WebSocket messages are settings and signals.
+pub fn asks(message: &Value) -> bool {
+    let mut all = Vec::new();
+    strings(message, "", &mut all);
+    all.iter()
+        .any(|(key, s)| PROMPT_KEYS.contains(key) && language_score(s) > 0)
+}
+
 pub fn response(body: &str) -> String {
     if sse::looks_like(body) {
         return streamed(body);
+    }
+    if let Some(events) = labelled_lines(body) {
+        return streamed(&events);
     }
     match serde_json::from_str::<Value>(body) {
         Ok(v) => {
@@ -88,6 +108,21 @@ pub fn response(body: &str) -> String {
         }
         Err(_) => String::new(),
     }
+}
+
+/// Lines such as `0:"Hello"`, which a popular web framework streams: the
+/// label before the colon says what kind of part follows.
+fn labelled_lines(body: &str) -> Option<String> {
+    let mut events = String::new();
+    for line in body.lines().filter(|l| !l.trim().is_empty()) {
+        let (label, value) = line.split_once(':')?;
+        let short = (1..=2).contains(&label.len());
+        if !short || !label.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return None;
+        }
+        writeln!(events, "data: {{\"{label}\":{value}}}\n").ok()?;
+    }
+    (!events.is_empty()).then_some(events)
 }
 
 /// Joins fragments per JSON location and returns the richest location.
@@ -150,6 +185,13 @@ mod tests {
     }
 
     #[test]
+    fn settings_are_not_questions() {
+        assert!(asks(&json!({"type": "chat", "payload": {"text": "hello"}})));
+        assert!(!asks(&json!({"event": "setOptions", "locale": "en-US"})));
+        assert!(!asks(&json!({"type": "ping", "message": ""})));
+    }
+
+    #[test]
     fn joins_deltas_and_collapses_snapshots() {
         let deltas = "data: {\"t\":\"tok\",\"d\":\"Use \"}\n\ndata: {\"t\":\"tok\",\"d\":\"openssl now\"}\n\n";
         assert_eq!(response(deltas), "Use openssl now");
@@ -157,5 +199,7 @@ mod tests {
         assert_eq!(response(snapshots), "Use openssl");
         let ndjson = "{\"response\":\"Hello \"}\n{\"response\":\"there you\"}\n";
         assert_eq!(response(ndjson), "Hello there you");
+        let labelled = "f:{\"messageId\":\"m1\"}\n0:\"Hello \"\n0:\"there you\"\nd:{\"finishReason\":\"stop\"}\n";
+        assert_eq!(response(labelled), "Hello there you");
     }
 }

@@ -6,8 +6,12 @@
 //!     cargo run -p saiph-e2e --example demo
 
 use anyhow::Result;
+use saiph_core::model::Severity;
 use saiph_e2e::World;
-use saiph_server::auth::{self, Role};
+use saiph_server::{
+    auth::{self, Role},
+    terms::Term,
+};
 use serde_json::json;
 
 const TEAMS: [&str; 6] = [
@@ -116,6 +120,12 @@ async fn main() -> Result<()> {
         for service in &mut d.catalog.services {
             service.sanctioned = matches!(service.id.as_str(), "claude" | "github-copilot");
         }
+        d.backend.terms.push(Term {
+            name: "Project Orion".into(),
+            words: vec!["project orion".into(), "проект орион".into()],
+            severity: Severity::High,
+            category: "internal_strategy".into(),
+        });
         Ok(())
     })
     .await?;
@@ -184,13 +194,16 @@ async fn main() -> Result<()> {
             .await?;
     }
     w.stored(PROMPTS.len() as i64).await?;
+    thread(&w, &client).await?;
+    w.stored(PROMPTS.len() as i64 + 4).await?;
 
     // The prompts above came from one device; give each a plausible author.
     let ids: Vec<(uuid::Uuid,)> =
         sqlx::query_as("SELECT id FROM interactions ORDER BY occurred_at")
             .fetch_all(db)
             .await?;
-    for (n, ((id,), (_, _, team))) in ids.iter().zip(PROMPTS).enumerate() {
+    let author = PROMPTS.iter().map(|p| p.2).chain(["Engineering"; 4]);
+    for (n, ((id,), team)) in ids.iter().zip(author).enumerate() {
         sqlx::query(
             "WITH who AS (SELECT p.pseud, p.team_id FROM people p JOIN teams t ON t.id = p.team_id
                           WHERE t.name = $2 ORDER BY p.pseud OFFSET $3 LIMIT 1),
@@ -201,8 +214,9 @@ async fn main() -> Result<()> {
         )
         .bind(id)
         .bind(team)
-        .bind((n % 3) as i64)
-        .bind(n as f64 * 0.7 + 0.1)
+        // The last four are one thread, so they keep one author and hour.
+        .bind(if n < PROMPTS.len() { n % 3 } else { 1 } as i64)
+        .bind(if n < PROMPTS.len() { n as f64 * 0.7 + 0.1 } else { 0.05 - n as f64 * 0.002 })
         .execute(db)
         .await?;
     }
@@ -266,6 +280,7 @@ async fn main() -> Result<()> {
         (Role::Security, "security"),
         (Role::Platform, "platform"),
         (Role::Admin, "admin"),
+        (Role::Operator, "operator"),
         (Role::Auditor, "auditor"),
         (Role::Employee, ""),
     ] {
@@ -286,6 +301,56 @@ async fn main() -> Result<()> {
     }
     println!("\nPress Ctrl+C to stop and delete everything.");
     tokio::signal::ctrl_c().await?;
+    Ok(())
+}
+
+/// A longer conversation in a browser, with a file.
+async fn thread(w: &World, client: &reqwest::Client) -> Result<()> {
+    let turns = [
+        (
+            "The migration for Project Orion locks the orders table for minutes. How do I add this column without downtime?",
+            "Add it as nullable first, which only touches the catalog:\n\nALTER TABLE orders ADD COLUMN region text;\n\nThen backfill in batches of a few thousand rows, and add the constraint as NOT VALID before validating it.",
+        ),
+        (
+            "Can you write the backfill?",
+            "WITH batch AS (\n  SELECT id FROM orders WHERE region IS NULL LIMIT 5000 FOR UPDATE SKIP LOCKED\n)\nUPDATE orders o SET region = c.region\nFROM batch b, customers c\nWHERE o.id = b.id AND c.id = o.customer_id;\n\nRepeat until it updates no rows.",
+        ),
+        (
+            "It fails with: connection to postgres://orion:Zx81-qwerty@10.20.0.14/orders refused",
+            "That address refuses connections, so check that the port is open from your machine. You also pasted a password: change it, since it is now outside your company.",
+        ),
+    ];
+    let part = reqwest::multipart::Part::bytes(
+        b"id,name,email\n1,Ada,ada@corp.example\n2,Bek,bek@corp.example".to_vec(),
+    )
+    .file_name("orders-sample.csv")
+    .mime_str("text/csv")?;
+    client
+        .post("https://api.anthropic.com/v1/files")
+        .multipart(reqwest::multipart::Form::new().part("file", part))
+        .send()
+        .await?;
+    let mut messages = Vec::new();
+    for (prompt, answer) in turns {
+        messages.push(json!({"role": "user", "content": prompt}));
+        let reply = json!({"model": "claude-sonnet-5-6", "content": [{"type": "text", "text": answer}],
+                           "usage": {"input_tokens": 400, "output_tokens": answer.len() / 4}});
+        w.answer(
+            "api.anthropic.com",
+            200,
+            "application/json",
+            &[&reply.to_string()],
+        );
+        client
+            .post("https://api.anthropic.com/v1/messages")
+            .header("content-type", "application/json")
+            .body(json!({"model": "claude-sonnet-5-6", "messages": messages}).to_string())
+            .send()
+            .await?
+            .bytes()
+            .await?;
+        messages.push(json!({"role": "assistant", "content": answer}));
+    }
     Ok(())
 }
 

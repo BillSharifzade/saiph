@@ -1,0 +1,37 @@
+# The backend's settings inside Docker. ${NAMES} come from .env.
+# After a change: docker compose restart server
+
+database_url = "postgres://saiph:${POSTGRES_PASSWORD}@db/saiph"
+key_dir = "/var/lib/saiph-server/keys"
+content_store = "file:///var/lib/saiph-server/content"
+# content_store = "s3://bucket/prefix"   # with AWS_ACCESS_KEY_ID,
+# AWS_SECRET_ACCESS_KEY, AWS_REGION and, unless it is Amazon, AWS_ENDPOINT in .env
+create_keys = true
+
+public_url = "${SAIPH_URL}"
+gateway_names = ["${SAIPH_HOST}"]
+gateway_url = "https://${SAIPH_HOST}:${SAIPH_GATEWAY_PORT}"
+gateway_listen = "0.0.0.0:8443"
+console_listen = "0.0.0.0:8080"
+
+# Email for alerts and summaries.
+# [smtp]
+# host = "smtp.example.com"
+# from = "Saiph <saiph@example.com>"
+# user = "saiph@example.com"
+# password = "${SMTP_PASSWORD}"
+# security = "starttls"       # or "tls", or "none" for a relay inside
+
+# Signing in with the company account. Allow the address
+# <public_url>/sso/callback at the provider.
+# [sso]
+# name = "Microsoft"
+# issuer = "https://login.microsoftonline.com/<tenant id>/v2.0"
+# client_id = "..."
+# client_secret = "${SSO_SECRET}"
+
+# A language model that labels topics better than the built-in word lists. It
+# receives redacted prompts, so prefer one that runs inside the company.
+# [classifier]
+# url = "http://ollama:11434/v1"
+# model = "qwen3:8b"

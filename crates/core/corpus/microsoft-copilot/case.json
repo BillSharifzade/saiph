@@ -1,0 +1,14 @@
+{
+  "host": "copilot.microsoft.com",
+  "method": "WEBSOCKET",
+  "path": "/c/api/chat",
+  "service": "microsoft-copilot",
+  "request_type": "application/json",
+  "response_type": "text/event-stream",
+  "expect": {
+    "prompt": "Draft a reminder about the October invoices",
+    "response": "Subject: October invoices\nPlease send them by Friday.",
+    "conversation_id": "Qm7cT4vXhLw2",
+    "truncated": false
+  }
+}

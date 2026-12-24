@@ -1,0 +1,12 @@
+data: {"event":"received","conversationId":"Qm7cT4vXhLw2","messageId":"a1"}
+
+data: {"event":"startMessage","conversationId":"Qm7cT4vXhLw2","messageId":"b2"}
+
+data: {"event":"appendText","messageId":"b2","partId":"p0","text":"Subject: October invoices\n"}
+
+data: {"event":"appendText","messageId":"b2","partId":"p0","text":"Please send them by Friday."}
+
+data: {"event":"partCompleted","messageId":"b2","partId":"p0"}
+
+data: {"event":"done","messageId":"b2"}
+

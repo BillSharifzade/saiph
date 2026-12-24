@@ -1,0 +1,12 @@
+event: ready
+data: {"request_message_id":1,"response_message_id":2}
+
+data: {"v":"Умножьте"}
+
+data: {"v":" сумму на"}
+
+data: {"v":" ставку налога."}
+
+event: finish
+data: {}
+

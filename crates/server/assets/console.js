@@ -16,6 +16,37 @@ document.addEventListener("pointermove", (event) => {
   tip.style.top = `${Math.max(event.clientY - height - 12, 8)}px`;
 });
 
+// The server knows only UTC; people read their own time.
+const formats = {
+  datetime: { dateStyle: "medium", timeStyle: "short" },
+  date: { dateStyle: "medium" },
+  time: { timeStyle: "short" },
+};
+for (const time of document.querySelectorAll("time[data-local]")) {
+  const at = new Date(time.dateTime);
+  time.title = `${at.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  time.textContent = at.toLocaleString("en-GB", formats[time.dataset.local]);
+}
+
+// The menu is folded only where it would push the page down.
+const rail = document.querySelector(".rail");
+const menu = rail?.querySelector(".menu");
+const fold = (folded) => {
+  rail.classList.toggle("folded", folded);
+  menu.setAttribute("aria-expanded", String(!folded));
+};
+if (menu) {
+  fold(true);
+  menu.addEventListener("click", () => fold(!rail.classList.contains("folded")));
+}
+
+for (const input of document.querySelectorAll("[data-fill]")) {
+  input.addEventListener("change", async () => {
+    const file = input.files[0];
+    if (file) document.getElementById(input.dataset.fill).value = await file.text();
+  });
+}
+
 // On narrow screens a row becomes a list, and each value needs its heading.
 for (const table of document.querySelectorAll("table.rows")) {
   const names = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
@@ -34,13 +65,25 @@ document.addEventListener("keydown", (event) => {
   }
 });
 
-document.addEventListener("click", (event) => {
+document.addEventListener("click", async (event) => {
   if (event.target.closest("[data-back]")) history.back();
+  const copy = event.target.closest("[data-copy]");
+  if (!copy) return;
+  const text = copy.previousElementSibling;
+  try {
+    await navigator.clipboard.writeText(text.textContent);
+    copy.textContent = "Copied";
+  } catch {
+    // Browsers allow copying only on secure pages. Select it instead.
+    getSelection().selectAllChildren(text);
+    copy.textContent = "Press Ctrl+C";
+  }
 });
 
 // A second click must not repeat an action. The button stays enabled for this
 // submission because its own value may be part of the form.
 document.addEventListener("submit", (event) => {
+  if ("again" in event.target.dataset) return;
   if (event.target.dataset.sent) return event.preventDefault();
   event.target.dataset.sent = "1";
   event.submitter?.setAttribute("aria-busy", "true");

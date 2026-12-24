@@ -1,21 +1,22 @@
-//! Devices, people, console accounts and the collection policy. This role
-//! runs the system but cannot read prompts or the audit log.
+//! Devices, people, console accounts and the collection policy: what it takes
+//! to run the system, without showing usage.
 
 use super::{Done, Fail, Page, invalid, ui};
 use crate::{
     App, audit,
     auth::{self, Area, Role, Session},
+    bundle::{self, Platform},
     retention,
 };
 use axum::{
     Form,
     extract::{Path, Query, State},
-    response::Redirect,
+    http::header,
+    response::{IntoResponse, Redirect, Response},
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use maud::html;
 use saiph_core::{
-    crypto::{random, sha256_hex},
     model::AgentHealth,
     policy::{Disclosure, ParseAt, WhenFull},
 };
@@ -67,14 +68,20 @@ pub async fn devices(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fl
         PSEUDONYMS,
         html! {
             (ui::notice(q.done.as_deref()))
-            form method="post" action="/devices/tokens" class="inline" {
-                (ui::field("Purpose of the token", html! { input name="label" required maxlength="80" placeholder="Finance laptops, January"; }))
-                (ui::field("Devices", html! { input name="uses" type="number" min="1" max="5000" value="1" required; }))
-                (ui::field("Valid for days", html! { input name="days" type="number" min="1" max="30" value="7" required; }))
-                button class="primary" { "Create enrollment token" }
+            details class="gate" open[rows.is_empty()] {
+                summary { "Add devices" }
+                form method="post" action="/devices" class="stack" {
+                    p { "Creates a command that installs the agent on Linux or Windows. The same command works for as many devices as you allow." }
+                    (ui::field("What it is for", html! { input name="label" required maxlength="80" placeholder="Finance laptops, January" autocomplete="off"; }))
+                    div class="inline" {
+                        (ui::field("Number of devices", html! { input name="uses" type="number" min="1" max="5000" value="1" required; }))
+                        (ui::field("Valid for days", html! { input name="days" type="number" min="1" max="30" value="7" required; }))
+                    }
+                    button class="primary" { "Create install command" }
+                }
             }
             @if rows.is_empty() {
-                (ui::empty("No devices enrolled", "Create a token above, then run “saiph-agent enroll” on a managed device."))
+                (ui::empty("No devices enrolled", "Create an install command above and run it on a managed device."))
             } @else {
                 table class="rows" {
                     caption { "Longest silent first" }
@@ -117,62 +124,95 @@ pub async fn devices(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fl
 }
 
 #[derive(Deserialize)]
-pub struct NewToken {
+pub struct NewDevices {
     label: String,
     uses: i32,
     days: i32,
 }
 
-pub async fn create_token(
+pub async fn add_devices(
     State(app): State<Arc<App>>,
     s: Session,
-    Form(f): Form<NewToken>,
+    Form(f): Form<NewDevices>,
 ) -> Page {
     s.need(Area::Devices)?;
-    if !(1..=5000).contains(&f.uses) || !(1..=30).contains(&f.days) || f.label.trim().is_empty() {
-        return Err(invalid(
-            "a token needs a purpose, 1 to 5000 devices and 1 to 30 days",
+    let token = auth::create_enroll_token(&app, &s.email, &f.label, f.uses, f.days)
+        .await
+        .map_err(invalid)?;
+    let mut ways = Vec::new();
+    for platform in Platform::ALL {
+        ways.push((
+            platform,
+            platform.available(&app),
+            platform.command(&app, &token)?,
         ));
     }
-    let token = format!("saiph-{}", hex::encode(random::<16>()));
-    let mut tx = app.db.begin().await?;
-    sqlx::query(
-        "INSERT INTO enroll_tokens (token_hash, label, max_uses, created_by, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))",
-    )
-    .bind(sha256_hex(token.as_bytes()))
-    .bind(f.label.trim())
-    .bind(f.uses)
-    .bind(&s.email)
-    .bind(f.days)
-    .execute(&mut *tx)
-    .await?;
-    audit::record(
-        &mut tx,
-        &app.keys,
-        audit::Action {
-            actor: &s.email,
-            action: "device.token",
-            target: f.label.trim(),
-            reason: None,
-            detail: json!({ "devices": f.uses, "days": f.days }),
-        },
-    )
-    .await?;
-    tx.commit().await?;
     Ok(ui::page(
         &s,
         "/devices",
-        "Enrollment token",
+        "Install the agent",
         PSEUDONYMS,
         html! {
-            p { "Copy it now; it is not stored and cannot be shown again. It enrolls " (ui::plural(f.uses.into(), "device", "devices")) " within " (ui::plural(f.days.into(), "day", "days")) "." }
-            pre { (token) }
-            p { "On the device, as administrator:" }
-            pre { "SAIPH_ENROLL_TOKEN=" (token) " saiph-agent enroll" }
-            p { a href="/devices" { "Back to devices" } }
+            p { "Works for " (ui::plural(f.uses.into(), "device", "devices")) " within " (ui::plural(f.days.into(), "day", "days")) ". Copy it now: it cannot be shown again. Anyone who has it can add a device." }
+            @for (platform, available, command) in &ways {
+                section {
+                    h2 { (platform.label()) }
+                    @if *available {
+                        p { @match platform {
+                            Platform::Linux => "Run in a terminal, on a 64-bit system with systemd:",
+                            Platform::Windows => "Run in PowerShell as administrator, on Windows 10 or later:",
+                        } }
+                        div class="copy" { pre { (command) } button type="button" data-copy { "Copy" } }
+                        form method="post" action="/devices/package" data-again {
+                            input type="hidden" name="token" value=(token);
+                            input type="hidden" name="platform" value=(platform.archive());
+                            button { "Download the package" }
+                            span class="muted" { " for Intune, Ansible or another deployment tool" }
+                        }
+                    } @else {
+                        p class="muted" { "This server has no agent for " (platform.label()) ". Put it at " code { (platform.file(&app).display()) } "." }
+                    }
+                }
+            }
+            section {
+                h2 { "Afterwards" }
+                p { "The device appears in the list within a minute. Open browsers need a restart before they are recorded." }
+                p { a href="/devices" { "Back to devices" } }
+            }
         },
     ))
+}
+
+#[derive(Deserialize)]
+pub struct Package {
+    token: String,
+    platform: String,
+}
+
+pub async fn package(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Form(f): Form<Package>,
+) -> Result<Response, Fail> {
+    s.need(Area::Devices)?;
+    let platform = Platform::ALL
+        .into_iter()
+        .find(|p| p.archive() == f.platform)
+        .ok_or(Fail::NotFound)?;
+    if !bundle::token_valid(&app, &f.token).await? {
+        return Err(invalid("this command has expired. Create a new one"));
+    }
+    let data =
+        tokio::task::spawn_blocking(move || bundle::build(&app, platform, &f.token)).await??;
+    let name = format!(
+        "attachment; filename=\"saiph-agent-{}\"",
+        platform.archive()
+    );
+    let headers = [
+        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+        (header::CONTENT_DISPOSITION, name),
+    ];
+    Ok((headers, data).into_response())
 }
 
 pub async fn revoke(State(app): State<Arc<App>>, s: Session, Path(id): Path<String>) -> Done {
@@ -219,6 +259,7 @@ pub struct PeopleQuery {
 
 pub async fn people(State(app): State<Arc<App>>, s: Session, Query(q): Query<PeopleQuery>) -> Page {
     s.need(Area::People)?;
+    let usage = s.role.may(Area::Activity);
     let search = q.q.as_deref().unwrap_or("").trim();
     let people: Vec<Person> = sqlx::query_as(
         "SELECT p.id, p.full_name, p.email, t.name AS team, count(a.os_user) AS accounts
@@ -241,7 +282,11 @@ pub async fn people(State(app): State<Arc<App>>, s: Session, Query(q): Query<Peo
         &s,
         "/people",
         "People",
-        "Names, but no usage. Who did what cannot be seen from here.",
+        if usage {
+            "Names. What one person did opens after you give a reason."
+        } else {
+            "Names, but no usage. Who did what cannot be seen from here."
+        },
         html! {
             (ui::notice(q.done.as_deref()))
             @if !unmatched.is_empty() {
@@ -285,7 +330,10 @@ pub async fn people(State(app): State<Arc<App>>, s: Session, Query(q): Query<Peo
                             @for p in &people {
                                 @let label = p.full_name.as_deref().or(p.email.as_deref()).unwrap_or("");
                                 tr {
-                                    td { (label) div class="muted" { (p.email.as_deref().unwrap_or("")) } }
+                                    td {
+                                        @if usage { a href={ "/people/" (p.id) } { (label) } } @else { (label) }
+                                        div class="muted" { (p.email.as_deref().unwrap_or("")) }
+                                    }
                                     td { (p.team.as_deref().unwrap_or("–")) }
                                     td class="num" { (p.accounts) }
                                     td {
@@ -308,8 +356,9 @@ pub async fn people(State(app): State<Arc<App>>, s: Session, Query(q): Query<Peo
                 h2 { "Import from the directory" }
                 form method="post" action="/people/import" class="stack" {
                     (ui::field_with_help("People as CSV", "One person per line: email, name, team. Existing people are updated; nobody is removed.", html! {
-                        textarea name="csv" rows="6" required placeholder="a.karimov@company.com,Amir Karimov,Finance" {}
+                        textarea id="csv" name="csv" rows="6" required placeholder="a.karimov@company.com,Amir Karimov,Finance" {}
                     }))
+                    (ui::field("Or fill it from a file", html! { input type="file" accept=".csv,text/csv,text/plain" data-fill="csv"; }))
                     button { "Import people" }
                 }
             }
@@ -366,6 +415,12 @@ pub async fn import_people(State(app): State<Arc<App>>, s: Session, Form(f): For
         .await?;
         done += 1;
     }
+    // Accounts made before their owner was in the directory.
+    sqlx::query(
+        "UPDATE users u SET person_id = p.id FROM people p WHERE u.person_id IS NULL AND lower(p.email) = u.email",
+    )
+    .execute(&mut *tx)
+    .await?;
     audit::record(
         &mut tx,
         &app.keys,
@@ -499,12 +554,42 @@ pub async fn erase(
     Ok(Redirect::to("/people?done=erased"))
 }
 
-type UserRow = (Uuid, String, String, Option<String>, bool);
+#[derive(FromRow)]
+struct User {
+    id: Uuid,
+    email: String,
+    role: String,
+    team_id: Option<i32>,
+    team: Option<String>,
+    disabled: bool,
+    last_seen: Option<DateTime<Utc>>,
+}
+
+fn role_choice(mine: Role, current: Role) -> maud::Markup {
+    html! {
+        select name="role" required {
+            @for r in Role::ALL.into_iter().filter(|r| mine.may_grant(*r)) {
+                option value=(r.as_str()) selected[r == current] { (r.label()) }
+            }
+        }
+    }
+}
+
+fn team_choice(teams: &[(i32, String)], current: Option<i32>) -> maud::Markup {
+    html! {
+        select name="team" {
+            option value="" { "None" }
+            @for (id, name) in teams { option value=(id) selected[Some(*id) == current] { (name) } }
+        }
+    }
+}
 
 pub async fn users(State(app): State<Arc<App>>, s: Session, Query(q): Query<Flash>) -> Page {
     s.need(Area::People)?;
-    let users: Vec<UserRow> = sqlx::query_as(
-        "SELECT u.id, u.email, u.role, t.name, u.disabled FROM users u LEFT JOIN teams t ON t.id = u.team_id
+    let users: Vec<User> = sqlx::query_as(
+        "SELECT u.id, u.email, u.role, u.team_id, t.name AS team, u.disabled,
+                (SELECT max(at) FROM audit_log a WHERE a.action = 'session.start' AND a.actor = u.email) AS last_seen
+         FROM users u LEFT JOIN teams t ON t.id = u.team_id
          ORDER BY u.disabled, u.role, u.email",
     )
     .fetch_all(&app.db)
@@ -521,33 +606,64 @@ pub async fn users(State(app): State<Arc<App>>, s: Session, Query(q): Query<Flas
             (ui::notice(q.done.as_deref()))
             form method="post" action="/users" class="inline" {
                 (ui::field("Work email", html! { input name="email" type="email" required autocomplete="off"; }))
-                (ui::field("Role", html! {
-                    select name="role" required { @for r in Role::ALL { option value=(r.as_str()) selected[r == Role::Employee] { (r.label()) } } }
-                }))
-                (ui::field("Team, for a lead", html! {
-                    select name="team" { option value="" { "None" } @for (id, name) in &teams { option value=(id) { (name) } } }
-                }))
+                (ui::field("Role", role_choice(s.role, Role::Employee)))
+                (ui::field("Team, for a lead", team_choice(&teams, None)))
                 button class="primary" { "Create account" }
             }
             table class="rows" {
-                thead { tr { th { "Email" } th { "Role" } th { "Team" } th { "Change" } } }
+                thead { tr { th { "Email" } th { "Role" } th { "Team" } th { "Last signed in" } th { "Change" } } }
                 tbody {
-                    @for (id, email, role, team, disabled) in &users {
+                    @for u in &users {
+                        @let role = Role::parse(&u.role).unwrap_or(Role::Employee);
                         tr {
-                            td { (email) }
-                            td { (Role::parse(role).map_or_else(|| role.clone(), |r| r.label().to_owned())) }
-                            td { (team.as_deref().unwrap_or("–")) }
+                            td { (u.email) }
+                            td { (role.label()) div class="muted" { (role.sees()) } }
+                            td { (u.team.as_deref().unwrap_or("–")) }
+                            td { @match u.last_seen { Some(at) => (ui::ago(at)), None => "Never" } }
                             td {
-                                @if *disabled { span class="muted" { "Disabled" } }
-                                @else if *email == s.email { span class="muted" { "You" } }
-                                @else { form method="post" action={ "/users/" (id) "/disable" } { button { "Disable account" } } }
+                                @if u.email == s.email { span class="muted" { "You" } }
+                                @else if !s.role.may_grant(role) { span class="muted" { "Only an administrator can" } }
+                                @else if u.disabled {
+                                    form method="post" action={ "/users/" (u.id) "/enable" } class="actions" { span class="muted" { "Disabled" } button { "Enable" } }
+                                } @else {
+                                    details class="gate" {
+                                        summary { "Change" }
+                                        form method="post" action={ "/users/" (u.id) "/role" } class="stack" {
+                                            (ui::field("Role", role_choice(s.role, role)))
+                                            (ui::field("Team, for a lead", team_choice(&teams, u.team_id)))
+                                            button { "Save role" }
+                                        }
+                                        div class="actions" {
+                                            form method="post" action={ "/users/" (u.id) "/password" } { button { "Set a new password" } }
+                                            form method="post" action={ "/users/" (u.id) "/disable" } { button class="danger" { "Disable account" } }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
+            details {
+                summary { "What each role sees" }
+                table { tbody { @for r in Role::ALL { tr { th scope="row" { (r.label()) } td { (r.sees()) } } } } }
+            }
         },
     ))
+}
+
+fn show_password(s: &Session, title: &str, email: &str, password: &str) -> maud::Markup {
+    ui::page(
+        s,
+        "/users",
+        title,
+        PSEUDONYMS,
+        html! {
+            p { "Give this password to " (email) " in person or through a password manager. It is not shown again. They can change it under Password." }
+            div class="copy" { pre { (password) } button type="button" data-copy { "Copy" } }
+            p { a href="/users" { "Back to console access" } }
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -560,52 +676,72 @@ pub struct NewUser {
 pub async fn create_user(State(app): State<Arc<App>>, s: Session, Form(f): Form<NewUser>) -> Page {
     s.need(Area::People)?;
     let role = Role::parse(&f.role).ok_or(Fail::NotFound)?;
+    if !s.role.may_grant(role) {
+        return Err(Fail::Denied);
+    }
     let team = f.team.parse::<i32>().ok().filter(|_| role == Role::Lead);
     let password = auth::create_user(&app, &s.email, &f.email, role, team)
         .await
         .map_err(invalid)?;
-    Ok(ui::page(
+    Ok(show_password(
         &s,
-        "/users",
         "Account created",
-        PSEUDONYMS,
-        html! {
-            p { "Give this password to " (f.email.trim()) " in person or through a password manager. It is not shown again." }
-            pre { (password) }
-            p { a href="/users" { "Back to console access" } }
-        },
+        f.email.trim(),
+        &password,
     ))
 }
 
-pub async fn disable_user(State(app): State<Arc<App>>, s: Session, Path(id): Path<Uuid>) -> Done {
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct UserChange {
+    role: String,
+    team: String,
+}
+
+pub async fn change_user(
+    State(app): State<Arc<App>>,
+    s: Session,
+    Path((id, change)): Path<(Uuid, String)>,
+    Form(f): Form<UserChange>,
+) -> Result<Response, Fail> {
     s.need(Area::People)?;
-    let mut tx = app.db.begin().await?;
-    let email: Option<String> = sqlx::query_scalar(
-        "UPDATE users SET disabled = true WHERE id = $1 AND email <> $2 RETURNING email",
-    )
-    .bind(id)
-    .bind(&s.email)
-    .fetch_optional(&mut *tx)
-    .await?;
-    let email = email.ok_or(Fail::NotFound)?;
-    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-    audit::record(
-        &mut tx,
-        &app.keys,
-        audit::Action {
-            actor: &s.email,
-            action: "user.disable",
-            target: &email,
-            reason: None,
-            detail: json!({}),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Redirect::to("/users?done=disabled"))
+    let user: Option<(String, String)> =
+        sqlx::query_as("SELECT email, role FROM users WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?;
+    let (email, held) = user.ok_or(Fail::NotFound)?;
+    if email == s.email {
+        // Nobody can lock themselves out, so an administrator always remains.
+        return Err(invalid("you cannot change your own account here"));
+    }
+    if !Role::parse(&held).is_some_and(|r| s.role.may_grant(r)) {
+        return Err(Fail::Denied);
+    }
+    match change.as_str() {
+        "password" => {
+            let password = auth::reset_password(&app, &s.email, &email).await?;
+            Ok(show_password(&s, "New password", &email, &password).into_response())
+        }
+        "role" => {
+            let role = Role::parse(&f.role).ok_or(Fail::NotFound)?;
+            if !s.role.may_grant(role) {
+                return Err(Fail::Denied);
+            }
+            let team = f.team.parse::<i32>().ok().filter(|_| role == Role::Lead);
+            auth::change_role(&app, &s.email, id, role, team)
+                .await
+                .map_err(invalid)?;
+            Ok(Redirect::to("/users?done=role").into_response())
+        }
+        "disable" | "enable" => {
+            let disabled = change == "disable";
+            auth::set_disabled(&app, &s.email, id, disabled).await?;
+            let done = if disabled { "disabled" } else { "enabled" };
+            Ok(Redirect::to(&format!("/users?done={done}")).into_response())
+        }
+        _ => Err(Fail::NotFound),
+    }
 }
 
 pub async fn policy(State(app): State<Arc<App>>, s: Session, Query(q): Query<Flash>) -> Page {

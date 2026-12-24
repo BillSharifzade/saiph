@@ -1,9 +1,10 @@
 //! Page frame, form pieces and charts shared by every page.
 
-use crate::auth::{Area, Role, Session};
+use crate::auth::{ACCESS_MINUTES, Area, Role, Session};
 use chrono::{DateTime, NaiveDate, Utc};
 use maud::{DOCTYPE, Markup, html};
 use regex::Regex;
+use saiph_core::model::Finding;
 use std::sync::LazyLock;
 
 fn head(title: &str) -> Markup {
@@ -37,6 +38,7 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
             "Usage",
             vec![
                 ("/overview", "Overview", role.may(Area::Overview)),
+                ("/conversations", "Conversations", role.may(Area::Activity)),
                 (
                     "/teams",
                     if role == Role::Lead {
@@ -47,13 +49,19 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
                     role.may(Area::Teams),
                 ),
                 ("/services", "AI services", role.may(Area::Services)),
+                ("/reports", "Reports", role.may(Area::Overview)),
             ],
         ),
         (
             "Protection",
             vec![
-                ("/alerts", "Alerts", role.may(Area::Alerts)),
-                ("/exposure", "Data exposure", role.may(Area::Alerts)),
+                ("/alerts", "Alerts", role.may(Area::Activity)),
+                ("/exposure", "Data exposure", role.may(Area::Activity)),
+                (
+                    "/rules",
+                    "Detection rules",
+                    role.may(Area::Activity) || role.may(Area::Policy),
+                ),
                 ("/audit", "Audit log", role.may(Area::Audit)),
             ],
         ),
@@ -75,18 +83,20 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
                 a class="skip" href="#main" { "Skip to content" }
                 nav class="rail" aria-label="Main" {
                     a class="brand" href="/" { "Saiph" }
+                    button type="button" class="menu" { "Menu" }
                     @for (name, links) in &groups {
                         @if links.iter().any(|l| l.2) {
                             section {
                                 h2 { (name) }
                                 @for (href, label, _) in links.iter().filter(|l| l.2) {
-                                    a href=(href) aria-current=[path.starts_with(href).then_some("page")] { (label) }
+                                    a href=(href) aria-current=[(path == *href).then_some("page")] { (label) }
                                 }
                             }
                         }
                     }
                     section class="account" {
                         a href="/me" aria-current=[(path == "/me").then_some("page")] { "My data" }
+                        a href="/account" aria-current=[(path == "/account").then_some("page")] { "Password" }
                         p {
                             @if let Some((name, domain)) = session.email.split_once('@') { (name) wbr; "@" (domain) }
                             br; (role.label())
@@ -95,6 +105,12 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
                     }
                 }
                 main id="main" {
+                    @if let Some(access) = &session.access {
+                        form method="post" action="/access/close" class="access" {
+                            p { strong { "Names and text are open until " (clock_only(access.until)) "." } " Every view is logged with your reason: " q { (access.reason) } }
+                            button { "Close now" }
+                        }
+                    }
                     header {
                         h1 { (title) }
                         p class="visibility" { (visibility) }
@@ -102,6 +118,35 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
                     (body)
                 }
             }
+        }
+    }
+}
+
+/// Asks for a reason before names and text are shown, then returns `here`.
+pub fn gate(here: &str, text: &str) -> Markup {
+    html! {
+        form method="post" action="/access" class="access closed" {
+            input type="hidden" name="next" value=(here);
+            p { (text) " Names and text then stay open for " (ACCESS_MINUTES) " minutes, and everything you view is logged." }
+            div class="inline" {
+                (field("Reason", html! { input name="reason" required minlength="10" maxlength="300" autocomplete="off" placeholder="Case number, or a sentence"; }))
+                button { "Open names and text" }
+            }
+        }
+    }
+}
+
+pub fn select(
+    label: &str,
+    name: &str,
+    value: &str,
+    default: &str,
+    options: &[(&str, &str)],
+) -> Markup {
+    let value = if value.is_empty() { default } else { value };
+    html! {
+        label class="field" { span { (label) }
+            select name=(name) { @for (code, text) in options { option value=(code) selected[*code == value] { (text) } } }
         }
     }
 }
@@ -128,6 +173,14 @@ pub fn notice(code: Option<&str>) -> Markup {
         Some("erased") => "All data about that person was deleted.",
         Some("disabled") => "Account disabled and signed out.",
         Some("status") => "Alert updated.",
+        Some("password") => "Password changed. Your other sessions were signed out.",
+        Some("enabled") => "Account enabled.",
+        Some("role") => "Role changed.",
+        Some("rule") => "Detection rules saved. They apply to what arrives from now on.",
+        Some("notify") => "Delivery settings saved.",
+        Some("test") => {
+            "Test message queued. If it does not arrive within a minute, the reason is shown below."
+        }
         _ => return html! {},
     };
     html! { p class="notice" role="status" { (text) } }
@@ -165,9 +218,61 @@ pub fn ago(at: DateTime<Utc>) -> Markup {
         1..60 => format!("{minutes} min ago"),
         60..1440 => format!("{} h ago", minutes / 60),
         1440..10080 => plural(minutes / 1440, "day ago", "days ago"),
-        _ => at.format("%-d %b %Y").to_string(),
+        _ => {
+            return html! { time datetime=(at.to_rfc3339()) data-local="date" { (at.format("%-d %b %Y")) } };
+        }
     };
     html! { time datetime=(at.to_rfc3339()) title=(at.format("%Y-%m-%d %H:%M UTC")) { (text) } }
+}
+
+/// A date and time. The page's script turns it into the reader's own zone.
+pub fn clock(at: DateTime<Utc>) -> Markup {
+    html! { time datetime=(at.to_rfc3339()) data-local="datetime" { (at.format("%-d %b %Y, %H:%M UTC")) } }
+}
+
+fn clock_only(at: DateTime<Utc>) -> Markup {
+    html! { time datetime=(at.to_rfc3339()) data-local="time" { (at.format("%H:%M UTC")) } }
+}
+
+pub fn bytes(n: u64) -> String {
+    match n {
+        ..1000 => plural(n as i64, "byte", "bytes"),
+        1000..1_000_000 => format!("{} KB", (n as f64 / 1000.0).round()),
+        _ => format!("{:.1} MB", n as f64 / 1_000_000.0),
+    }
+}
+
+pub fn language(code: &str) -> &str {
+    match code {
+        "en" => "English",
+        "ru" => "Russian",
+        "tg" => "Tajik",
+        "uz" => "Uzbek",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        "tr" => "Turkish",
+        "fa" => "Persian",
+        "ar" => "Arabic",
+        "zh" => "Chinese",
+        "uk" => "Ukrainian",
+        "und" | "unknown" => "Not recognised",
+        other => other,
+    }
+}
+
+/// Findings as "AWS key, 3 emails". The company's own words are kept in the
+/// text, so `own` tells them apart from what was removed.
+pub fn found(findings: &[Finding], own: bool) -> String {
+    findings
+        .iter()
+        .filter(|f| f.rule.starts_with("TERM:") == own)
+        .map(|f| match f.count {
+            1 => rule(&f.rule),
+            n => format!("{} ({n})", rule(&f.rule)),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 const SEVERITIES: [&str; 4] = ["Low", "Medium", "High", "Critical"];
@@ -202,6 +307,14 @@ pub fn category(code: &str) -> &str {
     }
 }
 
+pub fn categories(codes: &[String]) -> String {
+    codes
+        .iter()
+        .map(|c| category(c))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 pub fn channel(code: &str) -> &'static str {
     match code {
         "web" => "Browser",
@@ -227,6 +340,9 @@ pub fn sentence(s: &str) -> String {
 }
 
 pub fn rule(code: &str) -> String {
+    if let Some(name) = code.strip_prefix("TERM:") {
+        return name.to_owned();
+    }
     let name = code.split_once(':').map_or(code, |(_, n)| n);
     match name {
         "aws_key" | "aws_secret" => name.replacen("aws", "AWS", 1).replace('_', " "),
@@ -237,12 +353,14 @@ pub fn rule(code: &str) -> String {
         "gitlab_token" => "GitLab token".into(),
         "national_id" => "National ID".into(),
         "high_entropy" => "Random string".into(),
+        "bearer" => "Access token".into(),
+        "credential" => "Password".into(),
         other => sentence(&other.replace('_', " ")),
     }
 }
 
 /// Captured text, with every removal drawn as a labelled bar.
-pub fn redacted(text: &str) -> Markup {
+pub fn marked(text: &str) -> Markup {
     static MARK: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"〈((?:SECRET|PII):[a-z_]+|BLOB:\d+:[0-9a-f]+)〉").expect("static pattern")
     });
@@ -262,13 +380,11 @@ pub fn redacted(text: &str) -> Markup {
         })
         .collect();
     html! {
-        div class="captured" {
-            @for (before, label) in parts {
-                (before)
-                @if let Some(label) = label { span class="bar" title="Removed before storage" { (label) } }
-            }
-            (&text[last..])
+        @for (before, label) in parts {
+            (before)
+            @if let Some(label) = label { span class="bar" title="Removed before storage" { (label) } }
         }
+        (&text[last..])
     }
 }
 
@@ -280,6 +396,9 @@ pub struct Bar {
 
 /// Ranked horizontal bars. It is a real table, so it needs no other version.
 pub fn ranked(caption: &str, unit: &str, bars: &[Bar]) -> Markup {
+    if bars.is_empty() {
+        return html! {};
+    }
     let max = bars.iter().map(|b| b.value).max().unwrap_or(0).max(1);
     html! {
         table class="ranked" {
@@ -395,7 +514,7 @@ mod tests {
 
     #[test]
     fn captured_text_is_escaped_and_removals_are_labelled() {
-        let out = redacted("<script>x</script> key 〈SECRET:aws_key〉 end").into_string();
+        let out = marked("<script>x</script> key 〈SECRET:aws_key〉 end").into_string();
         assert!(out.contains("&lt;script&gt;"));
         assert!(out.contains(">AWS key</span> end"));
         assert!(!out.contains('〈'));

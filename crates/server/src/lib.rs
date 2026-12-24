@@ -3,19 +3,25 @@
 
 pub mod audit;
 pub mod auth;
+pub mod bundle;
+pub mod classifier;
 pub mod config;
 pub mod console;
 pub mod content;
 pub mod gateway;
 pub mod governance;
 pub mod keys;
+pub mod notify;
 pub mod pipeline;
 pub mod retention;
+pub mod sso;
+pub mod terms;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use config::Config;
 use governance::Governance;
 use keys::Keys;
+use saiph_core::crypto::random;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use std::{future::Future, sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Notify, task::JoinSet};
@@ -27,6 +33,12 @@ pub struct App {
     pub content: content::ContentStore,
     pub classifier: Box<dyn pipeline::Classifier>,
     pub attempts: auth::Attempts,
+    pub config: Config,
+    /// For the few services this server calls: webhooks, sign-in, a model.
+    pub http: reqwest::Client,
+    /// Proves that whoever creates the first administrator can read this
+    /// server's output. New on every start.
+    pub setup_code: String,
     /// Signals workers that events arrived.
     pub wake: Notify,
 }
@@ -44,12 +56,43 @@ impl App {
             .run(&db)
             .await
             .context("migrating the schema")?;
-        let keys = Arc::new(Keys::load(&config.key_dir)?);
+        if config.create_keys && keys::missing(&config.key_dir) {
+            // New keys next to old data would make the old data unreadable.
+            let used: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM policies)")
+                .fetch_one(&db)
+                .await?;
+            ensure!(
+                !used,
+                "the keys in {} are gone but the database has data; restore the keys",
+                config.key_dir.display()
+            );
+            keys::generate(&config.key_dir)?;
+            tracing::warn!(
+                "created the keys in {}; back them up now",
+                config.key_dir.display()
+            );
+        }
+        let keys = Arc::new(Keys::load(&config.key_dir, &config.gateway_names)?);
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .user_agent("saiph-server")
+            .build()?;
+        let classifier: Box<dyn pipeline::Classifier> = match &config.classifier {
+            Some(model) => Box::new(classifier::Model::new(
+                model.clone(),
+                http.clone(),
+                db.clone(),
+            )),
+            None => Box::new(pipeline::KeywordClassifier),
+        };
         Ok(Arc::new(Self {
             governance: Governance::open(&db, keys.clone()).await?,
             content: content::ContentStore::open(&config.content_store, keys.clone())?,
-            classifier: Box::new(pipeline::KeywordClassifier),
+            classifier,
             attempts: auth::Attempts::default(),
+            config: config.clone(),
+            http,
+            setup_code: hex::encode(random::<8>()),
             wake: Notify::new(),
             keys,
             db,
@@ -79,6 +122,13 @@ pub async fn serve(
         let app = app.clone();
         async move {
             retention::work(app).await;
+            Ok(())
+        }
+    });
+    parts.spawn({
+        let app = app.clone();
+        async move {
+            notify::work(app).await;
             Ok(())
         }
     });

@@ -1,7 +1,11 @@
 //! The current policy: what is collected, from which services, for how long.
 //! Every change is a new version with an author and a reason.
 
-use crate::{audit, keys::Keys};
+use crate::{
+    audit,
+    keys::Keys,
+    terms::{Term, Terms},
+};
 use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
@@ -21,8 +25,11 @@ pub struct Backend {
     pub raw_days: i32,
     /// How long per-interaction metadata is kept.
     pub event_days: i32,
-    /// Groups smaller than this are never broken down, for anyone.
+    /// Roles that may not see individuals never get a group smaller than this.
     pub min_cohort: i64,
+    /// The company's own words to look for.
+    #[serde(default)]
+    pub terms: Vec<Term>,
 }
 
 impl Default for Backend {
@@ -31,6 +38,7 @@ impl Default for Backend {
             raw_days: 60,
             event_days: 395,
             min_cohort: 5,
+            terms: vec![],
         }
     }
 }
@@ -59,6 +67,7 @@ impl Document {
             (3..=100).contains(&b.min_cohort),
             "the smallest group must be 3 to 100 people"
         );
+        Terms::new(&b.terms)?;
         Ok(())
     }
 }
@@ -68,6 +77,7 @@ pub struct Current {
     pub backend: Backend,
     pub signed: SignedPolicy,
     pub catalog: CompiledCatalog,
+    pub terms: Terms,
     pub note: String,
     pub created_by: String,
 }
@@ -198,6 +208,7 @@ async fn read(db: &PgPool, keys: &Keys) -> Result<Current> {
     Ok(Current {
         signed: SignedPolicy::sign(&policy, &keys.policy),
         catalog: CompiledCatalog::new(policy.catalog.clone())?,
+        terms: Terms::new(&backend.terms)?,
         policy,
         backend: backend.0,
         note,

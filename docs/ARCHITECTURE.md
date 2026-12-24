@@ -15,7 +15,9 @@
 **Traffic.** Apps reach the agent through a PAC file, an explicit proxy, or on
 Linux a firewall redirect. Only hosts in the signed catalog are decrypted.
 Everything else is passed on by name, unread. Requests and responses stream
-through unchanged; the agent works on a copy.
+through unchanged; the agent works on a copy. WebSocket conversations are read
+message by message and cut into turns; to keep them readable, the agent does
+not offer the service compression.
 
 **Interception authority.** Each device creates its own signing key. The
 backend certifies it for 30 days, limited by a critical name constraint to the
@@ -49,12 +51,33 @@ selectors in `crates/core/config/catalog.toml`. A service added by its link
 alone starts with a heuristic that looks for common shapes. The console shows
 how much traffic each parser still understands.
 
+**Labels.** Topics and kinds of task come from word lists, or from a language
+model if one is configured. A model can raise the sensitivity that the word
+lists found, never lower it. Its answers are cached by content.
+
+**Own words.** Names the company adds under *Detection rules* are looked for
+after redaction and raise alerts like any other finding. The text itself stays
+readable, because such names are not secrets.
+
 **Repeated history.** Chat APIs resend the whole conversation each turn. Only
 the new turn is counted, classified and alerted on.
 
-**Identity.** Events carry a pseudonym. One table links it to a person. Names
-appear only through a request with a reason, which is logged. Groups below the
-minimum size are combined.
+**Identity.** Events carry a pseudonym. One table links it to a person. Groups
+below the minimum size are combined.
+
+**Names and text.** Administrators and security staff see conversations under
+pseudonyms, without text. To open names and text they give a reason; both then
+stay open for one hour in that session. Every list, search, conversation and
+person they look at in that hour is logged with the reason, and unusual amounts
+are flagged to the auditor.
+
+**Messages out.** Alerts and summaries wait in a table until the webhook or mail
+server has taken them, so an outage delays them. They name pseudonyms and kinds
+of data, never people or text.
+
+**Device packages.** The gateway serves the installer to whoever has a valid
+enrollment token. The command pins the gateway's public key, so a computer that
+trusts nothing of Saiph's yet still knows that it talks to the right server.
 
 **Audit.** Each entry authenticates the previous one with a key the database
 does not hold, and a trigger refuses changes. Someone with full database access
@@ -69,11 +92,15 @@ each entry's number and hash.
 | Executive | Organisation totals |
 | Team lead | Own team's totals |
 | Learning and development | All teams' totals |
-| Security | Alerts and exposure. Text and names with a logged reason |
+| Security | Alerts, conversations and exposure. Text and names with a logged reason |
 | Platform owner | Services and usage totals |
-| Administrator | Devices, people, policy. No usage and no text |
+| Operator | Devices, people, policy. No usage and no text |
 | Auditor | The audit log. No text |
+| Administrator | Everything. Text and names with a logged reason |
 | Employee | Own data. Every role has this page too |
+
+Only an administrator can create or change administrator, security and auditor
+accounts, and nobody can change their own.
 
 ## Departures from the specification
 
@@ -83,7 +110,8 @@ each entry's number and hash.
 | Next.js console | Pages rendered in Rust | "Realize it using Rust". It also allows a strict content policy with no inline script |
 | `os_user` on every event | Kept only in the account table | On the event it would defeat the pseudonym |
 | One event per direction | One per prompt and answer | They are always read together |
-| Classification by a language model | Keyword rules | Sending prompts to a model is a decision about data processing that should be yours. The `Classifier` trait is where it goes |
+| Classification by a language model | Optional | Sending prompts to a model is a decision about data processing that should be yours |
+| Administrators without access to usage | The role *Operator* | An administrator who sees everything was asked for. The separation is still available |
 
 One `saiph-server` process runs the gateway, workers and console. More
 processes can share a database and content store, since workers lock the rows

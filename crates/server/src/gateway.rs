@@ -1,14 +1,17 @@
 //! Where agents connect. Every route except enrollment needs a client
 //! certificate that belongs to an active device.
 
-use crate::{App, audit};
+use crate::{
+    App, audit,
+    bundle::{self, Platform},
+};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{StatusCode, request::Parts},
+    extract::{DefaultBodyLimit, FromRequestParts, Path, State},
+    http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
@@ -89,6 +92,7 @@ impl FromRequestParts<Arc<App>> for Device {
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
+        .route("/enroll/{token}/{file}", get(package))
         .route("/v1/enroll", post(enroll))
         .route("/v1/renew", post(renew))
         .route("/v1/heartbeat", post(heartbeat))
@@ -98,6 +102,27 @@ pub fn router(app: Arc<App>) -> Router {
             post(events).layer(DefaultBodyLimit::max(MAX_BATCH)),
         )
         .with_state(app)
+}
+
+/// The install package. Whoever holds a token may enroll with it, so it may
+/// also fetch the program. A wrong one looks like any other missing page.
+async fn package(
+    State(app): State<Arc<App>>,
+    Path((token, file)): Path<(String, String)>,
+) -> Result<Response, Failure> {
+    let missing = || {
+        let text = "This link has expired or was used up. Create a new one in the console.\n";
+        Failure(StatusCode::NOT_FOUND, text.into())
+    };
+    let platform = Platform::ALL
+        .into_iter()
+        .find(|p| p.archive() == file)
+        .ok_or_else(missing)?;
+    if !platform.available(&app) || !bundle::token_valid(&app, &token).await? {
+        return Err(missing());
+    }
+    let data = tokio::task::spawn_blocking(move || bundle::build(&app, platform, &token)).await??;
+    Ok(([(header::CONTENT_TYPE, "application/octet-stream")], data).into_response())
 }
 
 pub async fn serve(app: Arc<App>, listener: TcpListener) -> Result<()> {

@@ -378,6 +378,19 @@ const CODE_SIGNS: &[&str] = &[
     "```",
 ];
 
+/// Every topic a classifier may choose.
+pub fn topics() -> Vec<&'static str> {
+    let mut all: Vec<_> = TOPICS.iter().map(|t| t.0).collect();
+    all.push("other");
+    all
+}
+
+pub fn intents() -> Vec<&'static str> {
+    let mut all: Vec<_> = INTENTS.iter().map(|t| t.0).collect();
+    all.push("other");
+    all
+}
+
 const CODE_EXTENSIONS: &[&str] = &[
     "rs", "py", "js", "ts", "tsx", "jsx", "java", "kt", "go", "c", "h", "cpp", "cs", "rb", "php",
     "swift", "sql", "sh", "ps1", "ipynb", "tf", "yaml", "yml",

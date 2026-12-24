@@ -6,6 +6,7 @@ use crate::{
     hello::{self, Rewind},
     state::{Active, State},
     upstream::{ProxyBody, Upstream},
+    ws,
 };
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{
@@ -19,6 +20,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
     server::conn::auto,
 };
+use saiph_core::catalog::WEBSOCKET;
 use std::{convert::Infallible, io, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
@@ -254,7 +256,7 @@ impl Proxy {
         let os_user = attribution::os_user(peer).await;
         let service = service_fn(move |request| {
             let (proxy, host, os_user) = (self.clone(), host.clone(), os_user.clone());
-            async move { Ok::<_, Infallible>(proxy.forward(request, &host, os_user).await) }
+            async move { Ok::<_, Infallible>(proxy.forward(request, host, os_user).await) }
         });
         let mut server = auto::Builder::new(TokioExecutor::new());
         server.http1().timer(TokioTimer::new());
@@ -265,13 +267,13 @@ impl Proxy {
     }
 
     async fn forward(
-        &self,
+        self: Arc<Self>,
         mut request: Request<Incoming>,
-        host: &str,
+        host: String,
         os_user: String,
     ) -> Response<ProxyBody> {
-        let path = request.uri().path().to_owned();
-        let target = request.uri().path_and_query().map_or("/", |p| p.as_str());
+        let target = request.uri().path_and_query();
+        let target = target.map_or("/", |p| p.as_str()).to_owned();
         let Ok(uri) = format!("https://{host}{target}").parse::<Uri>() else {
             return plain(StatusCode::BAD_REQUEST, "unusable request target\n");
         };
@@ -281,12 +283,18 @@ impl Proxy {
         request.headers_mut().remove(header::HOST);
 
         if request.headers().contains_key(header::UPGRADE) {
-            return self.upgrade(request).await;
+            return self.upgrade(request, host, target, os_user).await;
         }
         strip_hop_by_hop(request.headers_mut());
 
         let mut pending = self
-            .head(&request, host, &path, os_user)
+            .head(
+                request.method().as_str(),
+                request.headers(),
+                &host,
+                &target,
+                os_user,
+            )
             .map(|head| self.recorder.follow(head));
         let (parts, body) = request.into_parts();
         let body = match &pending {
@@ -326,20 +334,24 @@ impl Proxy {
     /// `None` when this request is not one the catalog asks for.
     fn head(
         &self,
-        request: &Request<Incoming>,
+        method: &str,
+        headers: &HeaderMap,
         host: &str,
-        path: &str,
+        target: &str,
         os_user: String,
     ) -> Option<Head> {
         // Looked up per request: capture may have been switched off since the
         // connection was opened.
         let active = self.state.intercepting(host)?;
-        let headers = request.headers();
-        let hit = active.catalog.find(host, request.method().as_str(), path)?;
+        let path = target.split('?').next().unwrap_or_default();
+        let hit = active.catalog.find(host, method, path)?;
         let personal = active.policy.settings.exclude_personal_accounts
             && active
                 .catalog
-                .is_personal(&hit.service.id, |h| headers.get(h)?.to_str().ok());
+                .is_personal(&hit.service.id, |name| match name {
+                    ":path" => Some(target),
+                    _ => headers.get(name)?.to_str().ok(),
+                });
         let agent = headers
             .get(header::USER_AGENT)
             .and_then(|v| v.to_str().ok());
@@ -353,7 +365,7 @@ impl Proxy {
             os_user,
             app,
             host: host.to_owned(),
-            method: request.method().to_string(),
+            method: method.to_owned(),
             path: path.to_owned(),
             request_type: text(headers, header::CONTENT_TYPE),
             request_encoding: text(headers, header::CONTENT_ENCODING),
@@ -361,9 +373,39 @@ impl Proxy {
         })
     }
 
-    /// WebSockets are relayed but not read.
-    async fn upgrade(&self, mut request: Request<Incoming>) -> Response<ProxyBody> {
+    /// Relays an upgraded connection. Catalogued WebSockets are read as well.
+    async fn upgrade(
+        self: Arc<Self>,
+        mut request: Request<Incoming>,
+        host: String,
+        target: String,
+        os_user: String,
+    ) -> Response<ProxyBody> {
         let client: OnUpgrade = hyper::upgrade::on(&mut request);
+        let headers = request.headers().clone();
+        let head = {
+            let (proxy, host) = (self.clone(), host.clone());
+            move || {
+                proxy
+                    .head(WEBSOCKET, &headers, &host, &target, os_user.clone())
+                    .map(|head| Head {
+                        request_type: "application/json".into(),
+                        request_encoding: String::new(),
+                        ..head
+                    })
+            }
+        };
+        let is_websocket = request
+            .headers()
+            .get(header::UPGRADE)
+            .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        let read = is_websocket && head().is_some();
+        if read {
+            // Both sides then agree on plain messages instead of compressed.
+            request
+                .headers_mut()
+                .remove(header::SEC_WEBSOCKET_EXTENSIONS);
+        }
         let request = request.map(|b| b.boxed());
         let mut response = match self.upstream.http1.request(request).await {
             Ok(r) => r,
@@ -376,11 +418,18 @@ impl Proxy {
         };
         if response.status() == StatusCode::SWITCHING_PROTOCOLS {
             let server = hyper::upgrade::on(&mut response);
+            let recorder = self.recorder.clone();
             tokio::spawn(async move {
-                if let (Ok(client), Ok(server)) = tokio::join!(client, server) {
-                    let _ =
-                        copy_bidirectional(&mut TokioIo::new(client), &mut TokioIo::new(server))
-                            .await;
+                let (Ok(client), Ok(server)) = tokio::join!(client, server) else {
+                    return;
+                };
+                let (mut client, mut server) = (TokioIo::new(client), TokioIo::new(server));
+                match self.state.intercepting(&host).filter(|_| read) {
+                    Some(active) => {
+                        let limit = active.policy.settings.max_body_bytes;
+                        ws::relay(client, server, limit, recorder, head).await;
+                    }
+                    None => drop(copy_bidirectional(&mut client, &mut server).await),
                 }
             });
         }

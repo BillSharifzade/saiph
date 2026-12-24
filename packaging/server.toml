@@ -1,8 +1,18 @@
-# /etc/saiph/server.toml
+# /etc/saiph/server.toml, for running without Docker. ${NAMES} are replaced
+# with environment variables, for example from an EnvironmentFile= in the unit.
 database_url = "postgres:///saiph?host=/run/postgresql"
 key_dir = "/var/lib/saiph-server/keys"
 content_store = "file:///var/lib/saiph-server/content"
-# content_store = "s3://saiph-raw/prod"   # with AWS_ENDPOINT set for MinIO
-gateway_names = ["saiph-gateway.example.com"]
-gateway_listen = "0.0.0.0:8443"
+# content_store = "s3://saiph-raw/prod"   # with the usual AWS_* variables
+
+# Where people open the console. A proxy with HTTPS stands in front of it.
+public_url = "https://saiph.example.com"
 console_listen = "127.0.0.1:8080"
+
+# What devices connect to, directly and not through that proxy.
+gateway_names = ["saiph.example.com"]
+gateway_listen = "0.0.0.0:8443"
+# gateway_url = "https://saiph.example.com:8443"   # if a port mapping changes it
+agent_dir = "/usr/share/saiph/agents"
+
+# Email, company sign-in and a language model: see packaging/docker/server.toml.

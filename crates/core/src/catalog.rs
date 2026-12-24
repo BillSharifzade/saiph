@@ -15,6 +15,9 @@ const BUILTIN: &str = include_str!("../config/catalog.toml");
 /// Name of the parser used until a service has its own mapping.
 pub const GENERIC_PARSER: &str = "generic";
 
+/// Stands for the method of a matcher that reads WebSocket messages.
+pub const WEBSOCKET: &str = "WEBSOCKET";
+
 /// Personal channels that must never be decrypted, whatever an admin adds to
 /// the catalog. Compiled into both the backend and the agent.
 const NEVER_INTERCEPT: &[&str] = &[
@@ -83,6 +86,7 @@ pub enum MatchKind {
 pub struct Matcher {
     /// Exact host names, or `*.example.com` for its subdomains.
     pub hosts: Vec<String>,
+    /// HTTP methods, or [`WEBSOCKET`].
     #[serde(default = "post_only")]
     pub methods: Vec<String>,
     /// Regular expressions over the path. Empty matches every path.
@@ -103,6 +107,7 @@ fn post_only() -> Vec<String> {
 /// Recognises a personal account from a request header.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersonalRule {
+    /// `:path` stands for the requested path with its query.
     pub header: String,
     /// Look inside a JWT carried by the header, at this path in its claims.
     #[serde(default)]
@@ -146,6 +151,9 @@ pub enum RequestFormat {
 #[serde(default)]
 pub struct RequestSpec {
     pub format: RequestFormat,
+    /// `path=value`; a body without it is not a question. For WebSockets,
+    /// where settings and questions share one connection.
+    pub when: Option<String>,
     /// First path that yields text wins.
     pub prompt: Vec<String>,
     /// For services that re-send the thread on every turn.
@@ -328,7 +336,7 @@ impl Catalog {
             sanctioned: false,
             matchers: vec![Matcher {
                 hosts,
-                methods: post_only(),
+                methods: vec!["POST".into(), WEBSOCKET.into()],
                 paths: vec![],
                 parser: GENERIC_PARSER.into(),
                 kind: MatchKind::Chat,

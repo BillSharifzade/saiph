@@ -107,6 +107,115 @@ hosts = ["api.githubcopilot.com", "*.githubcopilot.com"]
 paths = ['/responses$']
 parser = "openai-responses"
 
+[[services]]
+id = "microsoft-copilot"
+name = "Microsoft Copilot"
+vendor = "Microsoft"
+status = "provisional"
+
+# Signed in with a personal Microsoft account. Work accounts use the Copilot
+# inside Microsoft 365, which this entry does not cover.
+[[services.personal_when]]
+header = ":path"
+pattern = '[?&]accessToken=[^&]'
+
+[[services.matchers]]
+hosts = ["copilot.microsoft.com"]
+methods = ["WEBSOCKET"]
+paths = ['^/c/api/chat$']
+parser = "microsoft-copilot"
+
+[[services]]
+id = "deepseek"
+name = "DeepSeek"
+vendor = "DeepSeek"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["chat.deepseek.com"]
+paths = ['^/api/v\d+/chat/completion$']
+parser = "deepseek-web"
+
+[[services.matchers]]
+hosts = ["api.deepseek.com"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services]]
+id = "perplexity"
+name = "Perplexity"
+vendor = "Perplexity"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["www.perplexity.ai", "perplexity.ai"]
+paths = ['^/rest/sse/perplexity_ask$']
+parser = "perplexity-web"
+
+[[services.matchers]]
+hosts = ["api.perplexity.ai"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services]]
+id = "grok"
+name = "Grok"
+vendor = "xAI"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["grok.com"]
+paths = ['^/rest/app-chat/conversations/new$', '^/rest/app-chat/conversations/[^/]+/responses$']
+parser = "grok-web"
+
+[[services.matchers]]
+hosts = ["api.x.ai"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services.matchers]]
+hosts = ["api.x.ai"]
+paths = ['/responses$']
+parser = "openai-responses"
+
+[[services]]
+id = "mistral"
+name = "Mistral"
+vendor = "Mistral AI"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["chat.mistral.ai"]
+paths = ['^/api/(trpc/)?chat']
+parser = "generic"
+
+[[services.matchers]]
+hosts = ["api.mistral.ai", "codestral.mistral.ai"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services]]
+id = "qwen"
+name = "Qwen"
+vendor = "Alibaba"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["chat.qwen.ai"]
+paths = ['/chat/completions$']
+parser = "openai-chat"
+
+[[services]]
+id = "openrouter"
+name = "OpenRouter"
+vendor = "OpenRouter"
+status = "provisional"
+
+[[services.matchers]]
+hosts = ["openrouter.ai"]
+paths = ['^/api/v1/chat/completions$']
+parser = "openai-chat"
+
 [parsers.generic.request]
 format = "heuristic"
 [parsers.generic.response]
@@ -194,3 +303,35 @@ done = ["candidates[0].finishReason=STOP", "candidates[0].finishReason=MAX_TOKEN
 model = ["modelVersion"]
 tokens_in = ["usageMetadata.promptTokenCount"]
 tokens_out = ["usageMetadata.candidatesTokenCount"]
+
+# The parsers below follow public descriptions of these web apps and have not
+# been confirmed against live traffic.
+
+[parsers.microsoft-copilot.request]
+when = "event=send"
+prompt = ["content[*].text"]
+conversation = ["conversationId"]
+
+[parsers.microsoft-copilot.response]
+deltas = [{ when = "event=appendText", text = "text" }]
+done = ["event=done", "event=error"]
+
+[parsers.deepseek-web.request]
+prompt = ["prompt"]
+conversation = ["chat_session_id"]
+[parsers.deepseek-web.response]
+format = "heuristic"
+
+[parsers.perplexity-web.request]
+prompt = ["query_str", "params.dsl_query"]
+model = ["params.model_preference"]
+conversation = ["params.frontend_context_uuid"]
+[parsers.perplexity-web.response]
+format = "heuristic"
+
+[parsers.grok-web.request]
+prompt = ["message"]
+model = ["modelName"]
+conversation_in_path = '/conversations/([0-9a-f-]{36})/'
+[parsers.grok-web.response]
+format = "heuristic"

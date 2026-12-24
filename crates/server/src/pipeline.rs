@@ -1,6 +1,6 @@
 //! Parse, redact again, classify, attribute, store.
 
-use crate::{App, content::Content};
+use crate::{App, content::Content, notify};
 use anyhow::{Context, Result};
 use futures_util::future::BoxFuture;
 use saiph_core::{
@@ -212,13 +212,25 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
         context: parsed.context,
         files: parsed.files,
     };
-    let class = app.classifier.classify(&input).await?;
+    let mut class = app.classifier.classify(&input).await?;
     let ToClassify {
         prompt,
         context,
-        findings,
+        mut findings,
         files,
     } = input;
+    let names = files.iter().filter_map(|f| f.name.as_deref());
+    for (finding, category) in current
+        .terms
+        .find([prompt.as_str(), &context].into_iter().chain(names))
+    {
+        class.sensitivity = class.sensitivity.max(finding.severity);
+        if !class.data_categories.contains(&category) {
+            class.data_categories.push(category);
+            class.data_categories.sort_unstable();
+        }
+        findings.push(finding);
+    }
     let content = Content {
         prompt,
         context,
@@ -324,6 +336,7 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
     .rows_affected();
     if inserted == 1 && classified && class.sensitivity >= Severity::High {
         raise_alert(
+            app,
             &mut tx,
             id,
             &event,
@@ -413,6 +426,7 @@ async fn attribute(
 /// long thread about one contract is one item of work, not forty.
 #[allow(clippy::too_many_arguments)]
 async fn raise_alert(
+    app: &App,
     tx: &mut PgConnection,
     id: Uuid,
     event: &Envelope,
@@ -445,10 +459,10 @@ async fn raise_alert(
     .await?
     .rows_affected();
     if merged == 0 {
-        sqlx::query(
+        let alert: i64 = sqlx::query_scalar(
             "INSERT INTO alerts (interaction_id, conversation_id, pseud, service, severity,
                                  categories, rules, first_seen_at, last_seen_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) RETURNING id",
         )
         .bind(id)
         .bind(conversation)
@@ -458,8 +472,9 @@ async fn raise_alert(
         .bind(&class.data_categories)
         .bind(rules)
         .bind(event.captured_at)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
+        notify::alert(app, tx, alert, &event.service, pseud, class).await?;
     }
     Ok(())
 }

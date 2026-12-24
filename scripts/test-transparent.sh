@@ -83,7 +83,7 @@ cookie=$(curl -fsSi -H 'Origin: http://localhost:8080' localhost:8080/login \
 console /policy -d notice_reference=AUP-1 -d notice_url= -d effective_from=2026-01-01 -d dpia_reference=DPIA-1 \
 	-d capture_enabled=1 -d parse_at=backend -d when_full=drop_oldest -d raw_days=30 -d event_days=365 \
 	-d min_cohort=5 -d 'note=Go live'
-token=$(console /devices/tokens -d label=test -d uses=1 -d days=1 | command grep -o 'saiph-[0-9a-f]\{32\}' | sed -n 1p)
+token=$("${server[@]}" create-token test 2>/dev/null | command grep -o 'saiph-[0-9a-f]\{32\}' | sed -n 1p)
 
 install -d -o $agent -m 700 state
 install -d -o $agent run

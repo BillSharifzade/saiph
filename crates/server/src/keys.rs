@@ -1,16 +1,19 @@
 //! Every private key the backend holds, and what it signs with them.
 
 use anyhow::{Context, Result, anyhow, bail};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, DistinguishedName,
     DnType, ExtendedKeyUsagePurpose, GeneralSubtree, IsCa, Issuer, KeyPair, KeyUsagePurpose,
     NameConstraints,
 };
-use saiph_core::crypto::{SealKey, Signer, hmac_hex, random, sha256_hex};
+use saiph_core::crypto::{SealKey, Signer, hmac_hex, random, sha256, sha256_hex};
 use std::{fs, io::Write, path::Path};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
+use x509_parser::pem::parse_x509_pem;
 
+const GATEWAY_LIFETIME: Duration = Duration::days(1825);
 const CLIENT_LIFETIME: Duration = Duration::days(180);
 const INTERCEPTION_LIFETIME: Duration = Duration::days(30);
 
@@ -43,19 +46,23 @@ fn valid_for(params: &mut CertificateParams, lifetime: Duration) {
     params.not_after = now + lifetime;
 }
 
-fn root(name: &str) -> Result<(String, KeyPair, CertificateParams)> {
+fn root(name: &str) -> Result<(String, KeyPair)> {
     let key = KeyPair::generate()?;
     let mut params = CertificateParams::default();
     subject(&mut params, name);
     valid_for(&mut params, Duration::days(3650));
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-    Ok((params.self_signed(&key)?.pem(), key, params))
+    Ok((params.self_signed(&key)?.pem(), key))
+}
+
+pub fn missing(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |mut d| d.next().is_none())
 }
 
 /// Creates a full set of keys. Refuses to touch a directory that has any.
-pub fn generate(dir: &Path, gateway_names: &[String]) -> Result<()> {
-    if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) {
+pub fn generate(dir: &Path) -> Result<()> {
+    if !missing(dir) {
         bail!("{} is not empty; keys are never overwritten", dir.display());
     }
     fs::create_dir_all(dir)?;
@@ -72,21 +79,15 @@ pub fn generate(dir: &Path, gateway_names: &[String]) -> Result<()> {
             .with_context(|| format!("writing {name}"))
     };
 
-    let (ca_pem, ca_key, ca_params) = root("Saiph device CA")?;
-    let ca_key_pem = ca_key.serialize_pem();
-    let issuer = Issuer::new(ca_params, ca_key);
-    let key = KeyPair::generate()?;
-    let mut params = CertificateParams::new(gateway_names.to_vec())?;
-    subject(&mut params, "Saiph gateway");
-    valid_for(&mut params, Duration::days(825));
-    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let cert = params.signed_by(&key, &issuer)?;
+    let (ca_pem, ca_key) = root("Saiph device CA")?;
     write("gateway-ca.pem", ca_pem.as_bytes())?;
-    write("gateway-ca.key", ca_key_pem.as_bytes())?;
-    write("gateway.pem", cert.pem().as_bytes())?;
-    write("gateway.key", key.serialize_pem().as_bytes())?;
+    write("gateway-ca.key", ca_key.serialize_pem().as_bytes())?;
+    write(
+        "gateway.key",
+        KeyPair::generate()?.serialize_pem().as_bytes(),
+    )?;
 
-    let (root_pem, root_key, _) = root("Saiph AI service inspection root")?;
+    let (root_pem, root_key) = root("Saiph AI service inspection root")?;
     write("interception-root.pem", root_pem.as_bytes())?;
     write("interception-root.key", root_key.serialize_pem().as_bytes())?;
 
@@ -98,7 +99,18 @@ pub fn generate(dir: &Path, gateway_names: &[String]) -> Result<()> {
 }
 
 impl Keys {
-    pub fn load(dir: &Path) -> Result<Self> {
+    /// What `curl --pinnedpubkey` needs to recognise the gateway, whose
+    /// certificate no computer trusts before the agent is installed.
+    pub fn gateway_pin(&self) -> Result<String> {
+        let (_, pem) = parse_x509_pem(self.gateway_cert_pem.as_bytes())?;
+        let certificate = pem.parse_x509()?;
+        let digest = sha256(certificate.public_key().raw);
+        Ok(format!("sha256//{}", STANDARD.encode(digest)))
+    }
+
+    /// `gateway_names` go into a fresh certificate for the same key, so it
+    /// follows the configuration and does not run out between restarts.
+    pub fn load(dir: &Path, gateway_names: &[String]) -> Result<Self> {
         let read = |name: &str| {
             fs::read(dir.join(name))
                 .with_context(|| format!("reading {name} in {}; run `init` first", dir.display()))
@@ -117,12 +129,20 @@ impl Keys {
                 key,
             )?)
         };
+        let gateway_ca = issuer("gateway-ca")?;
+        let gateway_key_pem = pem("gateway.key")?;
+        let mut params = CertificateParams::new(gateway_names.to_vec())
+            .context("`gateway_names` has something that is not a host name")?;
+        subject(&mut params, "Saiph gateway");
+        valid_for(&mut params, GATEWAY_LIFETIME);
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let gateway = params.signed_by(&KeyPair::from_pem(&gateway_key_pem)?, &gateway_ca)?;
         Ok(Self {
             gateway_ca_pem: pem("gateway-ca.pem")?,
-            gateway_cert_pem: pem("gateway.pem")?,
-            gateway_key_pem: pem("gateway.key")?,
+            gateway_cert_pem: gateway.pem(),
+            gateway_key_pem,
             interception_root_pem: pem("interception-root.pem")?,
-            gateway_ca: issuer("gateway-ca")?,
+            gateway_ca,
             interception_root: issuer("interception-root")?,
             policy: Signer::from_pkcs8(&read("policy.key")?)?,
             content: seal("content.key")?,
@@ -193,19 +213,18 @@ fn parse_csr(pem: &str) -> Result<CertificateSigningRequestParams> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use x509_parser::prelude::*;
 
     fn keys() -> (std::path::PathBuf, Keys) {
         let dir = std::env::temp_dir().join(format!("saiph-keys-{}", Uuid::now_v7()));
-        generate(&dir, &["localhost".into()]).unwrap();
-        let keys = Keys::load(&dir).unwrap();
+        generate(&dir).unwrap();
+        let keys = Keys::load(&dir, &["localhost".into()]).unwrap();
         (dir, keys)
     }
 
     #[test]
     fn devices_get_only_the_powers_they_need() {
         let (dir, keys) = keys();
-        assert!(generate(&dir, &[]).is_err(), "existing keys are kept");
+        assert!(generate(&dir).is_err(), "existing keys are kept");
         fs::remove_dir_all(dir).unwrap();
 
         // The device asks to be a certificate authority for another name.

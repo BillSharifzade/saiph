@@ -13,22 +13,27 @@ anyhow.workspace = true
 arc-swap.workspace = true
 argon2 = { version = "0.5", features = ["std"] }
 axum = { version = "0.8", features = ["macros"] }
+base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 clap.workspace = true
 csv = "1"
+flate2 = "1"
 futures-util.workspace = true
 hex.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 maud = { version = "0.27", features = ["axum"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls", "aws-lc-rs", "rustls-platform-verifier", "hostname"] }
 object_store = { version = "0.12", features = ["aws", "fs"] }
 rcgen.workspace = true
 regex.workspace = true
+reqwest = { version = "0.13", default-features = false, features = ["json", "form", "rustls", "http2"] }
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "macros", "migrate", "chrono", "uuid", "json"] }
+tar = { version = "0.4", default-features = false }
 time = "0.3"
 tokio.workspace = true
 tokio-rustls.workspace = true
@@ -38,3 +43,4 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 x509-parser.workspace = true
+zip = { version = "7", default-features = false, features = ["deflate"] }

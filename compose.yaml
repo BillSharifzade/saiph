@@ -1,0 +1,54 @@
+# Started by scripts/up.sh, which also writes .env.
+name: saiph
+
+services:
+  server:
+    image: saiph   # built by scripts/up.sh
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      db: { condition: service_healthy }
+    env_file: .env   # everything server.toml refers to as ${NAME}
+    environment:
+      SAIPH_GATEWAY_PORT: ${SAIPH_GATEWAY_PORT:-8443}
+    ports:
+      - "${SAIPH_GATEWAY_PORT:-8443}:8443"            # devices
+      - "127.0.0.1:${SAIPH_CONSOLE_PORT:-8080}:8080"  # the console, for this computer only
+    volumes:
+      - data:/var/lib/saiph-server
+      - ./packaging/docker/server.toml:/etc/saiph/server.toml:ro
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+  db:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: saiph
+      POSTGRES_DB: saiph
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run scripts/up.sh}
+    volumes:
+      - db:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U saiph -d saiph"]
+      interval: 10s
+      start_period: 60s
+      start_interval: 1s
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: [https]
+    restart: unless-stopped
+    depends_on: [server]
+    environment:
+      SAIPH_HOST: ${SAIPH_HOST}
+    ports: ["80:80", "443:443"]
+    volumes:
+      - ./packaging/docker/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data
+
+volumes:
+  data:
+  db:
+  caddy:

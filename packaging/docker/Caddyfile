@@ -1,0 +1,12 @@
+# HTTPS for the console.
+{$SAIPH_HOST} {
+	# A public name gets a certificate that every browser knows. For a name
+	# that exists only inside the company, Caddy makes one itself and browsers
+	# warn. To use your own: tls /data/cert.pem /data/key.pem
+	tls {
+		issuer acme
+		issuer internal
+	}
+	encode zstd gzip
+	reverse_proxy server:8080
+}

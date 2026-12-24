@@ -1,0 +1,1 @@
+{"chat_session_id":"0f6d2c1e-6b1a-4f0e-9a51-2d1f3f5b7c11","parent_message_id":null,"prompt":"Как посчитать НДС?","ref_file_ids":[],"thinking_enabled":false,"search_enabled":false}

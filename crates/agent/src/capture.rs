@@ -11,7 +11,7 @@ use hyper::body::{Body, Frame, Incoming, SizeHint};
 use saiph_core::{
     catalog::MatchKind,
     model::{Channel, Envelope, Payload},
-    parse::{Exchange, parse},
+    parse::{Exchange, ends_answer, parse},
     policy::ParseAt,
     redact,
 };
@@ -68,6 +68,7 @@ impl Drop for Copied {
 }
 
 /// What is known when the request head arrives.
+#[derive(Clone)]
 pub struct Head {
     pub active: Arc<Active>,
     pub service: String,
@@ -143,6 +144,32 @@ impl Recorder {
             finished: false,
             recorder: self.clone(),
         }
+    }
+}
+
+/// For conversations that arrive as messages rather than as two bodies.
+impl Pending {
+    pub fn sent(&mut self, data: &[u8]) {
+        self.request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(data);
+    }
+
+    pub fn received(&mut self, data: &[u8]) {
+        self.response.push(data);
+    }
+
+    pub fn ends_answer(&self, parser: &str, message: &str) -> bool {
+        let head = self.head.as_ref();
+        let parsers = head.map(|h| &h.active.catalog.catalog().parsers);
+        parsers
+            .and_then(|p| p.get(parser))
+            .is_some_and(|p| ends_answer(p, message))
+    }
+
+    pub fn finished(&mut self) {
+        self.finished = true;
     }
 }
 

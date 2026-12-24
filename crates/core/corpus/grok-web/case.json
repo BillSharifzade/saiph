@@ -1,0 +1,14 @@
+{
+  "host": "grok.com",
+  "method": "POST",
+  "path": "/rest/app-chat/conversations/new",
+  "service": "grok",
+  "request_type": "application/json",
+  "response_type": "application/json",
+  "expect": {
+    "prompt": "What does a stop-loss order do?",
+    "response": "It sells once the price falls to a level you set.",
+    "model": "grok-4",
+    "truncated": false
+  }
+}

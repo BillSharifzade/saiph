@@ -1,26 +1,30 @@
 //! The console: server-rendered, and scoped to the signed-in role.
 
+mod account;
+mod activity;
 mod admin;
 mod alerts;
 mod oversight;
 mod overview;
+mod reports;
+mod rules;
 mod services;
-mod ui;
+mod start;
+pub mod ui;
 
 use crate::{
     App,
     auth::{self, Area, Role, Session},
 };
 use axum::{
-    Form, Router,
-    extract::{FromRequestParts, Request, State},
+    Router,
+    extract::{DefaultBodyLimit, FromRequestParts, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
 use maud::{Markup, html};
-use serde::Deserialize;
 use std::sync::Arc;
 
 const COOKIE: &str = "saiph_session";
@@ -89,20 +93,20 @@ impl IntoResponse for Fail {
     }
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(COOKIE)?.strip_prefix('='))
+        .find_map(|c| c.trim().strip_prefix(name)?.strip_prefix('='))
 }
 
 impl FromRequestParts<Arc<App>> for Session {
     type Rejection = Fail;
 
     async fn from_request_parts(parts: &mut Parts, app: &Arc<App>) -> Result<Self, Fail> {
-        let token = cookie(&parts.headers).ok_or(Fail::SignIn)?;
+        let token = cookie(&parts.headers, COOKIE).ok_or(Fail::SignIn)?;
         auth::session(app, token).await?.ok_or(Fail::SignIn)
     }
 }
@@ -120,28 +124,48 @@ impl Session {
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/", get(start))
-        .route("/login", get(login_page).post(login))
-        .route("/logout", post(logout))
+        .route("/healthz", get(healthy))
+        .route("/login", get(account::login_page).post(account::login))
+        .route("/logout", post(account::logout))
+        .route("/setup", get(account::setup_page).post(account::setup))
+        .route("/sso", get(account::sso_start))
+        .route("/sso/callback", get(account::sso_finish))
+        .route(
+            "/account",
+            get(account::account).post(account::change_password),
+        )
+        .route("/access", post(activity::open_access))
+        .route("/access/close", post(activity::close_access))
         .route("/overview", get(overview::org))
         .route("/teams", get(overview::teams))
         .route("/teams/{id}", get(overview::team))
+        .route("/conversations", get(activity::list))
+        .route("/conversations/{id}", get(activity::conversation))
         .route("/alerts", get(alerts::queue))
         .route("/alerts/{id}", get(alerts::detail))
         .route("/alerts/{id}/status", post(alerts::set_status))
-        .route("/interactions/{id}/content", post(alerts::open_content))
-        .route("/alerts/{id}/identity", post(alerts::reveal_identity))
         .route("/exposure", get(alerts::exposure))
+        .route("/rules", get(rules::rules).post(rules::add))
+        .route("/rules/remove", post(rules::remove))
+        .route("/reports", get(reports::reports).post(reports::save))
+        .route("/reports/test", post(reports::test))
+        .route("/reports/usage.csv", get(reports::usage_csv))
         .route("/services", get(services::list).post(services::add))
         .route("/services/{id}", post(services::change))
-        .route("/devices", get(admin::devices))
-        .route("/devices/tokens", post(admin::create_token))
+        .route("/devices", get(admin::devices).post(admin::add_devices))
+        .route("/devices/package", post(admin::package))
         .route("/devices/{id}/revoke", post(admin::revoke))
         .route("/people", get(admin::people))
-        .route("/people/import", post(admin::import_people))
+        .route(
+            "/people/import",
+            post(admin::import_people).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route("/people/accounts", post(admin::match_account))
+        .route("/people/{id}", get(activity::one_person))
+        .route("/people/{id}/export", get(activity::export_person))
         .route("/people/{id}/erase", post(admin::erase))
         .route("/users", get(admin::users).post(admin::create_user))
-        .route("/users/{id}/disable", post(admin::disable_user))
+        .route("/users/{id}/{change}", post(admin::change_user))
         .route("/policy", get(admin::policy).post(admin::save_policy))
         .route("/audit", get(oversight::audit))
         .route("/me", get(oversight::me))
@@ -203,60 +227,19 @@ async fn protect(request: Request, next: Next) -> Response {
     response
 }
 
+async fn healthy(State(app): State<Arc<App>>) -> Result<&'static str, Fail> {
+    sqlx::query("SELECT 1").execute(&app.db).await?;
+    Ok("ok\n")
+}
+
 /// Everyone lands where their work is.
 async fn start(session: Session) -> Redirect {
     Redirect::to(match session.role {
         Role::Security => "/alerts",
-        Role::Executive | Role::Platform | Role::Enablement => "/overview",
+        Role::Admin | Role::Executive | Role::Platform | Role::Enablement => "/overview",
         Role::Lead => "/teams",
-        Role::Admin => "/devices",
+        Role::Operator => "/devices",
         Role::Auditor => "/audit",
         Role::Employee => "/me",
     })
-}
-
-#[derive(Deserialize)]
-struct Credentials {
-    email: String,
-    password: String,
-}
-
-fn login_form(email: &str, error: Option<&str>) -> Markup {
-    ui::bare(
-        "Sign in",
-        html! {
-            h1 { "Sign in to Saiph" }
-            form method="post" action="/login" class="stack" {
-                @if let Some(error) = error { p class="error" role="alert" { (error) } }
-                (ui::field("Work email", html! {
-                    input type="email" name="email" value=(email) autocomplete="username" required autofocus;
-                }))
-                (ui::field("Password", html! {
-                    input type="password" name="password" autocomplete="current-password" required;
-                }))
-                button class="primary" { "Sign in" }
-            }
-        },
-    )
-}
-
-async fn login_page() -> Markup {
-    login_form("", None)
-}
-
-async fn login(State(app): State<Arc<App>>, Form(c): Form<Credentials>) -> Result<Response, Fail> {
-    let Some(token) = auth::log_in(&app, &c.email, &c.password).await? else {
-        let text = "That email and password do not match. After five attempts, wait 15 minutes.";
-        return Ok((StatusCode::UNAUTHORIZED, login_form(&c.email, Some(text))).into_response());
-    };
-    let value = format!("{COOKIE}={token}; Path=/; HttpOnly; Secure; SameSite=Strict");
-    Ok(([(header::SET_COOKIE, value)], Redirect::to("/")).into_response())
-}
-
-async fn logout(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, Fail> {
-    if let Some(token) = cookie(&headers) {
-        auth::log_out(&app, token).await?;
-    }
-    let value = format!("{COOKIE}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Strict");
-    Ok(([(header::SET_COOKIE, value)], Redirect::to("/login")).into_response())
 }

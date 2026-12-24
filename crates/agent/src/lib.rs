@@ -15,5 +15,6 @@ pub mod supervisor;
 mod tls;
 pub mod upload;
 pub mod upstream;
+mod ws;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

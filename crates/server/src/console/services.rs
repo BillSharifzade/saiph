@@ -1,6 +1,6 @@
 //! The catalog of AI services: what is recorded, and whether it is approved.
 
-use super::{Done, Fail, Page, invalid, ui};
+use super::{Done, Fail, Page, invalid, overview::smallest_group, ui};
 use crate::{
     App,
     auth::{Area, Session},
@@ -35,7 +35,7 @@ pub struct ListQuery {
 pub async fn list(State(app): State<Arc<App>>, s: Session, Query(q): Query<ListQuery>) -> Page {
     s.need(Area::Services)?;
     let current = app.governance.current();
-    let min = current.backend.min_cohort;
+    let min = smallest_group(&app, &s);
     let manage = s.role.may(Area::ManageServices);
     let used: HashMap<String, Use> = sqlx::query_as(
         "SELECT service, count(*) AS interactions, count(DISTINCT pseud) AS people,
@@ -56,7 +56,11 @@ pub async fn list(State(app): State<Arc<App>>, s: Session, Query(q): Query<ListQ
         &s,
         "/services",
         "AI services",
-        &format!("Totals only, last 30 days. Counts under {min} people are not shown."),
+        &if min > 1 {
+            format!("Totals only, last 30 days. Counts under {min} people are not shown.")
+        } else {
+            "The last 30 days.".to_owned()
+        },
         html! {
             (ui::notice(q.done.as_deref()))
             @for service in services.iter().filter(|x| used.get(&x.id).is_some_and(drifting)) {

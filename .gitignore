@@ -2,3 +2,6 @@
 /dev-data
 *.pem
 *.key
+/.env
+/saiph-keys
+/dist

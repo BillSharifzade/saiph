@@ -38,6 +38,28 @@ pub fn parse(spec: &ParserSpec, exchange: &Exchange) -> Option<Parsed> {
     (!out.prompt.is_empty() || !out.context.is_empty() || !out.files.is_empty()).then_some(out)
 }
 
+/// Whether a WebSocket message from the client asks something.
+pub fn starts_turn(spec: &ParserSpec, message: &str) -> bool {
+    if spec.request.format == RequestFormat::Heuristic {
+        return serde_json::from_str(message).is_ok_and(|v| heuristic::asks(&v));
+    }
+    let exchange = Exchange {
+        path: "",
+        request: message,
+        response: "",
+        cut_short: false,
+    };
+    read_request(&spec.request, &exchange)
+        .is_some_and(|p| !p.prompt.is_empty() || !p.files.is_empty())
+}
+
+/// Whether a WebSocket message from the service ends its answer.
+pub fn ends_answer(spec: &ParserSpec, message: &str) -> bool {
+    let done = &spec.response.done;
+    done.iter().any(|d| d == message)
+        || serde_json::from_str(message).is_ok_and(|v| done.iter().any(|d| holds(&v, d)))
+}
+
 fn read_request(spec: &RequestSpec, exchange: &Exchange) -> Option<Parsed> {
     let mut out = Parsed::default();
     let capture = |pattern: &Option<String>| {
@@ -61,6 +83,9 @@ fn read_request(spec: &RequestSpec, exchange: &Exchange) -> Option<Parsed> {
     }
 
     let body: Value = serde_json::from_str(exchange.request).ok()?;
+    if spec.when.as_ref().is_some_and(|w| !holds(&body, w)) {
+        return None;
+    }
     if spec.format == RequestFormat::Heuristic {
         out.heuristic = true;
         read_turns(&heuristic::common_turns(), &body, &mut out);

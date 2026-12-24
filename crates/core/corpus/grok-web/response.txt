@@ -1,0 +1,3 @@
+{"result":{"response":{"token":"It sells once","isThinking":false,"responseId":"r1"}}}
+{"result":{"response":{"token":" the price falls to","isThinking":false,"responseId":"r1"}}}
+{"result":{"response":{"token":" a level you set.","isThinking":false,"responseId":"r1"}}}

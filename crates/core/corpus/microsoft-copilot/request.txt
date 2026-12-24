@@ -1,0 +1,1 @@
+{"event":"send","conversationId":"Qm7cT4vXhLw2","content":[{"type":"text","text":"Draft a reminder about the October invoices"}],"mode":"chat","context":{}}

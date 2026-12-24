@@ -3,7 +3,7 @@
 
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, StreamBody, combinators::BoxBody};
 use hyper::{
     Request, Response,
@@ -42,11 +42,15 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::copy_bidirectional,
+    io::{AsyncRead, AsyncWrite, copy_bidirectional},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
 };
 use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{
+    WebSocketStream,
+    tungstenite::{Message, handshake::derive_accept_key, protocol::Role as Side},
+};
 
 /// Removed, with everything in it, when the test ends.
 pub struct TempDir(pub PathBuf);
@@ -143,6 +147,8 @@ pub struct World {
     pub agent: Agent,
     pub proxy: SocketAddr,
     pub console: String,
+    /// The gateway itself, without the switch in front of it.
+    pub gateway: String,
     pub internet: SocketAddr,
     /// Signs the real services' certificates.
     pub internet_root: String,
@@ -158,10 +164,11 @@ pub struct World {
     pub dir: TempDir,
 }
 
-pub const HOSTS: [&str; 6] = [
+pub const HOSTS: [&str; 7] = [
     "api.anthropic.com",
     "chatgpt.com",
     "claude.ai",
+    "copilot.microsoft.com",
     "files.oaiusercontent.com",
     "intranet.example",
     "api.openai.com",
@@ -181,9 +188,18 @@ impl World {
 
     /// The same, with the console on a chosen address.
     pub async fn start_at(capture: bool, console: SocketAddr) -> Result<Self> {
+        Self::start_with(capture, console, |_| ()).await
+    }
+
+    /// The same, with changes to the server's configuration.
+    pub async fn start_with(
+        capture: bool,
+        console: SocketAddr,
+        adjust: impl FnOnce(&mut ServerConfigFile),
+    ) -> Result<Self> {
         let dir = TempDir::new();
         let (postgres, database_url) = Postgres::start(&dir.0)?;
-        let config = ServerConfigFile {
+        let mut config = ServerConfigFile {
             database_url,
             key_dir: dir.0.join("keys"),
             content_store: format!("file://{}", dir.0.join("content").display()),
@@ -191,8 +207,16 @@ impl World {
             gateway_listen: ([127, 0, 0, 1], 0).into(),
             console_listen: console,
             workers: 2,
+            public_url: None,
+            gateway_url: None,
+            agent_dir: dir.0.join("agents"),
+            create_keys: false,
+            smtp: None,
+            sso: None,
+            classifier: None,
         };
-        keys::generate(&config.key_dir, &config.gateway_names)?;
+        adjust(&mut config);
+        keys::generate(&config.key_dir)?;
         let mut tries = 0;
         let app = loop {
             match App::open(&config).await {
@@ -256,6 +280,7 @@ impl World {
             agent,
             proxy,
             console: console_url,
+            gateway: format!("https://localhost:{}", gateway_addr.port()),
             internet,
             internet_root,
             interception_root: fs::read_to_string(dir.0.join("agent/interception-root.pem"))?,
@@ -320,20 +345,40 @@ impl World {
     pub async fn sign_in(&self, role: Role, team: Option<i32>) -> Result<Console> {
         let email = format!("{}@corp.example", role.as_str());
         let password = auth::create_user(&self.app, "test", &email, role, team).await?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
-        let answer = http
+        let console = self.log_in(&email, &password).await?;
+        console.context("the new password was refused")
+    }
+
+    /// Signs in with a password, or returns `None` if it is refused.
+    pub async fn log_in(&self, email: &str, password: &str) -> Result<Option<Console>> {
+        let mut console = self.visitor()?;
+        let answer = console
+            .http
             .post(format!("{}/login", self.console))
             .header("origin", &self.console)
-            .form(&[("email", email.as_str()), ("password", password.as_str())])
+            .form(&[("email", email), ("password", password)])
             .send()
             .await?;
-        let cookie = answer.headers()["set-cookie"].to_str()?;
+        let Some(cookie) = answer.headers().get("set-cookie") else {
+            return Ok(None);
+        };
+        cookie
+            .to_str()?
+            .split(';')
+            .next()
+            .unwrap()
+            .clone_into(&mut console.cookie);
+        Ok(Some(console))
+    }
+
+    /// Someone who has not signed in.
+    pub fn visitor(&self) -> Result<Console> {
         Ok(Console {
-            cookie: cookie.split(';').next().unwrap().to_owned(),
+            cookie: String::new(),
             base: self.console.clone(),
-            http,
+            http: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
         })
     }
 
@@ -365,7 +410,25 @@ impl Console {
         Ok((r.status().as_u16(), r.text().await?))
     }
 
+    pub async fn open_access(&self, reason: &str) -> Result<()> {
+        let form = [("reason", reason), ("next", "/conversations")];
+        let (status, page) = self.post("/access", &form).await?;
+        ensure!(status == 303, "{page}");
+        Ok(())
+    }
+
     pub async fn post(&self, path: &str, form: &[(&str, &str)]) -> Result<(u16, String)> {
+        let (status, body) = self.send(path, form).await?;
+        Ok((status, String::from_utf8_lossy(&body).into_owned()))
+    }
+
+    pub async fn post_bytes(&self, path: &str, form: &[(&str, &str)]) -> Result<Bytes> {
+        let (status, body) = self.send(path, form).await?;
+        ensure!(status == 200, "{path} answered {status}");
+        Ok(body)
+    }
+
+    async fn send(&self, path: &str, form: &[(&str, &str)]) -> Result<(u16, Bytes)> {
         let r = self
             .http
             .post(format!("{}{path}", self.base))
@@ -374,7 +437,7 @@ impl Console {
             .form(form)
             .send()
             .await?;
-        Ok((r.status().as_u16(), r.text().await?))
+        Ok((r.status().as_u16(), r.bytes().await?))
     }
 }
 
@@ -501,6 +564,23 @@ async fn serve(
         .unwrap_or("")
         .to_owned();
     let empty = || http_body_util::Empty::new().boxed();
+    if let Some(key) = request.headers().get("sec-websocket-key") {
+        let accept = derive_accept_key(key.as_bytes());
+        let extensions = request.headers().get("sec-websocket-extensions").cloned();
+        let upgrade = hyper::upgrade::on(&mut request);
+        tokio::spawn(async move {
+            let stream = TokioIo::new(upgrade.await.unwrap());
+            assert!(extensions.is_none(), "compression was offered");
+            copilot(WebSocketStream::from_raw_socket(stream, Side::Server, None).await).await;
+        });
+        return Response::builder()
+            .status(101)
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-accept", accept)
+            .body(empty())
+            .unwrap();
+    }
     if request.headers().contains_key("upgrade") {
         let upgrade = hyper::upgrade::on(&mut request);
         tokio::spawn(async move {
@@ -542,4 +622,22 @@ async fn serve(
         .header("content-type", kind)
         .body(BodyExt::boxed(StreamBody::new(stream)))
         .unwrap()
+}
+
+/// Answers each question in pieces, the way Microsoft Copilot does.
+async fn copilot<S: AsyncRead + AsyncWrite + Unpin>(mut socket: WebSocketStream<S>) {
+    while let Some(Ok(message)) = socket.next().await {
+        let Ok(text) = message.to_text() else { break };
+        if !text.contains("\"event\":\"send\"") {
+            continue;
+        }
+        for reply in [
+            r#"{"event":"startMessage"}"#,
+            r#"{"event":"appendText","text":"Noted, "}"#,
+            r#"{"event":"appendText","text":"and filed."}"#,
+            r#"{"event":"done"}"#,
+        ] {
+            socket.send(Message::text(reply)).await.unwrap();
+        }
+    }
 }
