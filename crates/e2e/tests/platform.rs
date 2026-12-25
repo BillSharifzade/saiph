@@ -1479,6 +1479,7 @@ async fn a_language_model_refines_labels_and_may_fail() -> Result<()> {
             url,
             model: "small".into(),
             api_key: None,
+            share: 100,
         });
     })
     .await?;
@@ -1686,8 +1687,11 @@ async fn devices_get_a_package_only_with_a_valid_token() -> Result<()> {
             "gateway-ca.pem",
             "install.sh",
             "redirect.nft",
+            "release.json",
             "saiph-agent",
             "saiph-agent.service",
+            "saiph-update.path",
+            "saiph-update.service",
             "uninstall.sh"
         ]
         .map(|n| format!("saiph-agent/{n}"))

@@ -4,7 +4,7 @@ use crate::auth::{ACCESS_MINUTES, Area, Role, Session};
 use chrono::{DateTime, NaiveDate, Utc};
 use maud::{DOCTYPE, Markup, html};
 use regex::Regex;
-use saiph_core::model::Finding;
+use saiph_core::{model::Finding, redact};
 use std::sync::LazyLock;
 
 fn head(title: &str) -> Markup {
@@ -57,6 +57,7 @@ pub fn page(session: &Session, path: &str, title: &str, visibility: &str, body: 
             vec![
                 ("/alerts", "Alerts", role.may(Area::Activity)),
                 ("/exposure", "Data exposure", role.may(Area::Activity)),
+                ("/redaction", "Redaction check", role.may(Area::Activity)),
                 (
                     "/rules",
                     "Detection rules",
@@ -169,6 +170,13 @@ pub fn notice(code: Option<&str>) -> Markup {
         Some("policy") => "Policy published. Devices pick it up at their next heartbeat.",
         Some("service") => "Catalog updated and published to devices.",
         Some("revoked") => "Device revoked. It stops recording at its next heartbeat.",
+        Some("rollout") => {
+            "Update let through. Devices install it within minutes, once they are online."
+        }
+        Some("held") => "Update held back. Devices that have it keep it.",
+        Some("moved") => "Devices moved. They get the policy of their new group within a minute.",
+        Some("checked") => "Saved. Here is the next text.",
+        Some("mapping") => "Mapping published. Devices use it within a minute.",
         Some("matched") => "Account matched, and its earlier activity moved with it.",
         Some("erased") => "All data about that person was deleted.",
         Some("disabled") => "Account disabled and signed out.",
@@ -343,20 +351,7 @@ pub fn rule(code: &str) -> String {
     if let Some(name) = code.strip_prefix("TERM:") {
         return name.to_owned();
     }
-    let name = code.split_once(':').map_or(code, |(_, n)| n);
-    match name {
-        "aws_key" | "aws_secret" => name.replacen("aws", "AWS", 1).replace('_', " "),
-        "ai_api_key" => "AI API key".into(),
-        "jwt" => "JWT".into(),
-        "iban" => "IBAN".into(),
-        "github_token" => "GitHub token".into(),
-        "gitlab_token" => "GitLab token".into(),
-        "national_id" => "National ID".into(),
-        "high_entropy" => "Random string".into(),
-        "bearer" => "Access token".into(),
-        "credential" => "Password".into(),
-        other => sentence(&other.replace('_', " ")),
-    }
+    redact::name(code)
 }
 
 /// Captured text, with every removal drawn as a labelled bar.

@@ -18,6 +18,7 @@ struct State {
     flags: i64,
     unread: i64,
     undelivered: i64,
+    stopped: i64,
 }
 
 pub async fn panel(app: &App) -> Result<Markup, Fail> {
@@ -30,12 +31,21 @@ pub async fn panel(app: &App) -> Result<Markup, Fail> {
                 (SELECT count(*) FROM alerts WHERE status = 'open') AS alerts,
                 (SELECT count(*) FROM alerts WHERE status = 'open' AND severity = 3) AS severe,
                 (SELECT count(*) FROM audit_log WHERE action = 'oversight.flag' AND at > now() - interval '7 days') AS flags,
-                (SELECT count(*) FROM (SELECT FROM interactions WHERE kind = 'chat' AND occurred_at >= now() - interval '1 day'
+                (SELECT count(*) FROM (SELECT FROM interactions WHERE kind = 'chat' AND NOT blocked AND occurred_at >= now() - interval '1 day'
                     GROUP BY service HAVING count(*) >= 5 AND 5 * count(*) FILTER (WHERE parse = 'failed') >= count(*)) x) AS unread,
-                (SELECT count(*) FROM outbox WHERE sent_at IS NULL AND attempts >= 3) AS undelivered",
+                (SELECT count(*) FROM outbox WHERE sent_at IS NULL AND attempts >= 3) AS undelivered,
+                (SELECT count(*) FROM devices WHERE status = 'active'
+                    AND (last_stop->>'until')::timestamptz > now() - interval '7 days') AS stopped",
     )
     .fetch_one(&app.db)
     .await?;
+    let progress = super::devices::progress(app).await?;
+    let reached = crate::releases::reached(app).await?;
+    let beyond = progress
+        .iter()
+        .filter(|p| reached.is_none_or(|r| p.group > r));
+    let waiting: i64 = beyond.map(|p| p.waiting()).sum();
+    let failed: i64 = progress.iter().map(|p| p.failed).sum();
     let current = app.governance.current();
     let settings = &current.policy.settings;
     let approved = current
@@ -90,6 +100,32 @@ pub async fn panel(app: &App) -> Result<Markup, Fail> {
             format!(
                 "{} for more than a day",
                 ui::plural(s.silent, "device silent", "devices silent")
+            ),
+        ),
+        (
+            s.stopped,
+            "/devices",
+            format!(
+                "{} this week",
+                ui::plural(s.stopped, "agent was stopped", "agents were stopped")
+            ),
+        ),
+        (
+            failed,
+            "/devices",
+            ui::plural(
+                failed,
+                "device could not be updated",
+                "devices could not be updated",
+            ),
+        ),
+        (
+            waiting,
+            "/devices",
+            format!(
+                "Agent {} is ready for {}",
+                crate::releases::VERSION,
+                ui::plural(waiting, "device", "devices")
             ),
         ),
         (

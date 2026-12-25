@@ -1,0 +1,10 @@
+[Unit]
+Description=Saiph agent: installs an update that the company has signed
+After=network-online.target
+
+[Service]
+# The agent itself has no rights to replace anything. This checks the signature
+# with a key that the agent cannot change, and goes back if the update fails.
+Type=oneshot
+ExecStart=/usr/bin/saiph-agent apply-update
+TimeoutStartSec=15min

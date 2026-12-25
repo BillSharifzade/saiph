@@ -255,7 +255,7 @@ pub async fn exposure(State(app): State<Arc<App>>, s: Session) -> Page {
     let cells: Vec<Cell> = sqlx::query_as(
         "SELECT coalesce(t.name, '') AS team, c AS category, count(*) AS n
          FROM interactions i CROSS JOIN unnest(i.data_categories) c LEFT JOIN teams t ON t.id = i.team_id
-         WHERE i.occurred_at >= now() - interval '30 days' GROUP BY 1, 2",
+         WHERE NOT i.blocked AND i.occurred_at >= now() - interval '30 days' GROUP BY 1, 2",
     )
     .fetch_all(&app.db)
     .await?;
@@ -281,10 +281,19 @@ pub async fn exposure(State(app): State<Arc<App>>, s: Session) -> Page {
 
     let used: Vec<(String, i64, i64, i64)> = sqlx::query_as(
         "SELECT service, count(*), count(DISTINCT pseud), count(*) FILTER (WHERE sensitivity >= 2)
-         FROM interactions WHERE occurred_at >= now() - interval '30 days' GROUP BY 1 ORDER BY 4 DESC, 2 DESC",
+         FROM interactions WHERE NOT blocked AND occurred_at >= now() - interval '30 days' GROUP BY 1 ORDER BY 4 DESC, 2 DESC",
     )
     .fetch_all(&app.db)
     .await?;
+    let stopped: Vec<(String, bool, i64, i64)> = sqlx::query_as(
+        "SELECT service, kind = 'metadata', count(*), count(DISTINCT pseud)
+         FROM interactions WHERE blocked AND occurred_at >= now() - interval '30 days' GROUP BY 1, 2 ORDER BY 3 DESC",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    let current = app.governance.current();
+    let blocking = current.policy.settings.block_secrets
+        || current.policy.catalog.services.iter().any(|x| x.blocked);
     let shadow: Vec<_> = used
         .iter()
         .filter(|u| crate::pipeline::is_shadow(&app, &u.0))
@@ -312,6 +321,28 @@ pub async fn exposure(State(app): State<Arc<App>>, s: Session) -> Page {
                                         @let step = if n == 0 { 0 } else { 1 + ((n as f64 / max as f64).sqrt() * 5.99) as i64 };
                                         td class={ "h" (step.min(6)) } data-tip={ (team) ": " (ui::plural(n, "interaction", "interactions")) " with " (ui::category(c).to_lowercase()) } { (ui::number(n)) }
                                     }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            section {
+                h2 { "What was stopped" }
+                @if stopped.is_empty() && !blocking {
+                    (ui::empty("Nothing is blocked", "The agent can stop messages with a password or key in them, under Collection policy, and whole services, under AI services."))
+                } @else if stopped.is_empty() {
+                    (ui::empty("Nothing in the last 30 days", "Messages and visits that the agent stopped are counted here. They are not part of the figures above."))
+                } @else {
+                    table {
+                        thead { tr { th { "Service" } th { "Why" } th class="num" { "People" } th class="num" { "Times" } } }
+                        tbody {
+                            @for (service, whole, n, people) in &stopped {
+                                tr {
+                                    td { (service_name(&app, service)) }
+                                    td { @if *whole { "The service is blocked" } @else { "A password or key in the message" } }
+                                    td class="num" { (ui::number(*people)) }
+                                    td class="num" { (ui::number(*n)) }
                                 }
                             }
                         }

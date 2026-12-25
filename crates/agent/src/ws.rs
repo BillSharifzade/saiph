@@ -1,7 +1,11 @@
 //! Reads WebSocket conversations as they pass. Frames are forwarded before
 //! they are looked at, so a mistake here cannot delay or change a message.
+//! Only when the policy blocks secrets do questions wait until they are whole.
 
-use crate::capture::{Head, Pending, Recorder};
+use crate::{
+    block::{self, Why},
+    capture::{Head, Pending, Recorder},
+};
 use saiph_core::parse;
 use std::{
     io,
@@ -37,7 +41,7 @@ impl Frames {
             left: 0,
             mask: None,
             at: 0,
-            last: false,
+            last: true,
             control: false,
             message: Vec::new(),
             readable: false,
@@ -69,6 +73,11 @@ impl Frames {
                 self.message = Vec::new();
             }
         }
+    }
+
+    /// Whether no message is under way.
+    fn between(&self) -> bool {
+        self.left == 0 && self.last && self.head.is_empty()
     }
 
     /// Returns whether the frame's head is complete.
@@ -149,6 +158,22 @@ impl<F: Fn() -> Option<Head>> Turns<F> {
         }
     }
 
+    /// Whether this message must not leave. It is recorded as stopped.
+    fn stops(&self, message: &str) -> bool {
+        let Some(head) = (self.head)().filter(block::checks) else {
+            return false;
+        };
+        let stops = !block::secrets(&head, message.as_bytes()).is_empty();
+        if stops {
+            self.recorder.stopped(head, Why::Secret, message.as_bytes());
+        }
+        stops
+    }
+
+    fn checks(&self) -> bool {
+        (self.head)().is_some_and(|h| block::checks(&h))
+    }
+
     pub fn asked(&mut self, message: &str) {
         let Some(head) = (self.head)() else {
             self.current = None;
@@ -202,6 +227,41 @@ impl<F: Fn() -> Option<Head>> Turns<F> {
     }
 }
 
+/// Like [`pump`], but nothing leaves before the messages in it are whole and
+/// were looked at. One that may not leave ends the connection, which is the
+/// only answer this protocol has.
+async fn pump_checked<R: AsyncRead, W: AsyncWrite>(
+    mut from: ReadHalf<R>,
+    mut to: WriteHalf<W>,
+    limit: usize,
+    mut check: impl FnMut(&[u8]) -> Checked,
+) -> io::Result<()> {
+    let mut chunk = vec![0; 16 * 1024];
+    let mut held = Vec::new();
+    loop {
+        let n = from.read(&mut chunk).await?;
+        if n == 0 {
+            to.write_all(&held).await?;
+            return to.shutdown().await;
+        }
+        held.extend_from_slice(&chunk[..n]);
+        match check(&chunk[..n]) {
+            Checked::Stop => return Err(io::ErrorKind::PermissionDenied.into()),
+            Checked::Wait if held.len() <= limit => continue,
+            Checked::Wait | Checked::Pass => {}
+        }
+        to.write_all(&held).await?;
+        to.flush().await?;
+        held.clear();
+    }
+}
+
+enum Checked {
+    Pass,
+    Wait,
+    Stop,
+}
+
 async fn pump<R: AsyncRead, W: AsyncWrite>(
     mut from: ReadHalf<R>,
     mut to: WriteHalf<W>,
@@ -235,9 +295,31 @@ pub async fn relay<C, S>(
     let (from_client, to_client) = tokio::io::split(client);
     let (from_server, to_server) = tokio::io::split(server);
     let (mut questions, mut answers) = (Frames::new(limit), Frames::new(limit));
-    let up = pump(from_client, to_server, |data| {
-        questions.feed(data, |m| lock().asked(m));
-    });
+    let checked = lock().checks();
+    let up = async {
+        if !checked {
+            return pump(from_client, to_server, |data| {
+                questions.feed(data, |m| lock().asked(m));
+            })
+            .await;
+        }
+        pump_checked(from_client, to_server, limit, |data| {
+            let mut stop = false;
+            questions.feed(data, |m| {
+                let mut turns = lock();
+                stop |= turns.stops(m);
+                if !stop {
+                    turns.asked(m);
+                }
+            });
+            match (stop, questions.between()) {
+                (true, _) => Checked::Stop,
+                (false, true) => Checked::Pass,
+                (false, false) => Checked::Wait,
+            }
+        })
+        .await
+    };
     let down = pump(from_server, to_client, |data| {
         answers.feed(data, |m| lock().answered(m));
     });

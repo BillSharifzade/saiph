@@ -435,6 +435,34 @@ pub fn findings<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<Finding> {
         .collect()
 }
 
+/// Whether a finding is reason enough to stop a message. Random-looking
+/// strings are not: they are often harmless.
+pub fn is_secret(finding: &Finding) -> bool {
+    finding.rule.starts_with("SECRET:") && finding.severity >= Severity::High
+}
+
+/// What a rule finds, in words.
+pub fn name(rule: &str) -> String {
+    let name = rule.split_once(':').map_or(rule, |(_, n)| n);
+    match name {
+        "aws_key" | "aws_secret" => name.replacen("aws", "AWS", 1).replace('_', " "),
+        "ai_api_key" => "AI API key".into(),
+        "jwt" => "JWT".into(),
+        "iban" => "IBAN".into(),
+        "github_token" => "GitHub token".into(),
+        "gitlab_token" => "GitLab token".into(),
+        "national_id" => "National ID".into(),
+        "high_entropy" => "Random string".into(),
+        "bearer" => "Access token".into(),
+        "credential" => "Password".into(),
+        other => {
+            let mut chars = other.chars();
+            let first = chars.next().into_iter().flat_map(char::to_uppercase);
+            first.chain(chars).collect::<String>().replace('_', " ")
+        }
+    }
+}
+
 /// The rules this version knows, for showing to administrators.
 pub fn rules() -> Vec<(&'static str, Severity)> {
     let mut all: Vec<(&str, Severity)> = Vec::new();

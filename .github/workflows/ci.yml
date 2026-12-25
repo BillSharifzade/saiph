@@ -24,6 +24,10 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      # Installs the package on this machine, updates it and removes it again.
+      - run: cargo build --locked -p saiph-agent -p saiph-server
+      - run: sudo env "PATH=$PATH" scripts/test-linux.sh
+        timeout-minutes: 15
 
   # Installs the package on a real Windows, uses it and removes it again.
   windows:

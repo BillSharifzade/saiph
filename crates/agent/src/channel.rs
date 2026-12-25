@@ -6,7 +6,7 @@ use crate::{
     ws::{SILENCE, Turns},
 };
 use bytes::Bytes;
-use hyper::body::{Body, Frame, Incoming, SizeHint};
+use hyper::body::{Body, Frame, SizeHint};
 use saiph_core::{
     catalog::ChannelSpec,
     webchannel::{self, Reader},
@@ -155,25 +155,29 @@ impl Line {
 }
 
 /// Passes a body on and shows each piece, and whether it was the last.
-pub struct Tap<F> {
-    inner: Incoming,
+pub struct Tap<B, F> {
+    inner: B,
     see: F,
 }
 
-impl<F: FnMut(&[u8], bool) + Unpin> Tap<F> {
-    pub fn new(inner: Incoming, see: F) -> Self {
+impl<B, F: FnMut(&[u8], bool) + Unpin> Tap<B, F> {
+    pub fn new(inner: B, see: F) -> Self {
         Self { inner, see }
     }
 }
 
-impl<F: FnMut(&[u8], bool) + Unpin> Body for Tap<F> {
+impl<B, F> Body for Tap<B, F>
+where
+    B: Body<Data = Bytes> + Unpin,
+    F: FnMut(&[u8], bool) + Unpin,
+{
     type Data = Bytes;
-    type Error = hyper::Error;
+    type Error = B::Error;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
+    ) -> Poll<Option<Result<Frame<Bytes>, B::Error>>> {
         let frame = ready!(Pin::new(&mut self.inner).poll_frame(cx));
         let ended = self.inner.is_end_stream();
         match &frame {

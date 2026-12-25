@@ -25,21 +25,41 @@ id saiph >/dev/null 2>&1 ||
 install -d -o saiph -g saiph -m 700 /var/lib/saiph
 install -d -m 755 /etc/saiph /usr/share/saiph
 install -m 755 "$here/saiph-agent" /usr/bin/saiph-agent
-install -m 644 "$here/redirect.nft" /usr/share/saiph/
+install -m 644 "$here/redirect.nft" "$here/release.json" /usr/share/saiph/
 install -m 755 "$here/uninstall.sh" /usr/share/saiph/
-install -m 644 "$here/saiph-agent.service" /etc/systemd/system/
+install -m 644 "$here/saiph-agent.service" "$here/saiph-update.service" "$here/saiph-update.path" /etc/systemd/system/
 install -m 644 "$here/ca-environment.sh" /etc/profile.d/saiph-ca.sh
+# Kept to go back to, if a later update does not work.
+package=/usr/share/saiph/package
+if [ "$here" != $package ]; then
+	rm -rf $package
+	install -d -m 700 $package
+	for file in saiph-agent install.sh uninstall.sh saiph-agent.service saiph-update.service \
+		saiph-update.path redirect.nft ca-environment.sh release.json; do
+		cp "$here/$file" $package/
+	done
+fi
 # An update keeps the settings and identity this device already has.
+new=
 if [ ! -f /var/lib/saiph/device.json ]; then
 	install -m 644 "$here/gateway-ca.pem" "$here/agent.toml" /etc/saiph/
 	SAIPH_ENROLL_TOKEN=$(cat "$here/enroll-token") SAIPH_LOG=warn \
 		runuser -u saiph -- /usr/bin/saiph-agent enroll >/dev/null ||
 		fail "enrollment failed. Can this computer reach $(sed -n 's/^gateway = "\(.*\)"/\1/p' /etc/saiph/agent.toml)? The token may also have expired"
+	new=1
 fi
 
-# Programs must accept the certificates the agent makes for AI services.
+# Programs must accept the certificates the agent makes for AI services. These
+# two come from the enrollment only: the agent can write where they are kept,
+# so a later copy of them could have been tampered with.
 root=/etc/saiph/interception-root.pem
-install -m 644 /var/lib/saiph/interception-root.pem $root
+key=/usr/share/saiph/release-key
+[ -z "$new" ] && [ -f $root ] || install -m 644 /var/lib/saiph/interception-root.pem $root
+[ -z "$new" ] && [ -f $key ] || {
+	runuser -u saiph -- /usr/bin/saiph-agent release-key >$key.new
+	chmod 644 $key.new
+	mv $key.new $key
+}
 if [ -d /usr/local/share/ca-certificates ] && command -v update-ca-certificates >/dev/null; then
 	install -m 644 $root /usr/local/share/ca-certificates/saiph.crt
 	update-ca-certificates >/dev/null 2>&1
@@ -91,6 +111,7 @@ fi
 
 systemctl daemon-reload
 systemctl enable -q saiph-agent
+systemctl enable -q --now saiph-update.path
 systemctl restart saiph-agent
 echo "Installed. Browsers that are open need a restart."
 echo "See what is recorded with: saiph-agent status"

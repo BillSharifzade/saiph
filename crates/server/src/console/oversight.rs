@@ -30,6 +30,7 @@ fn describe(action: &str) -> &str {
         "access.open" => "Gave a reason to see names and text",
         "content.open" => "Opened a conversation",
         "content.list" => "Listed conversations with their text",
+        "content.check" => "Checked what was removed from a text",
         "content.search" => "Searched in captured text",
         "person.open" => "Opened a person's page",
         "person.export" => "Downloaded a person's data",
@@ -37,6 +38,9 @@ fn describe(action: &str) -> &str {
         "oversight.flag" => "Flagged unusual access",
         "alert.status" => "Changed an alert",
         "policy.publish" => "Published a policy",
+        "agent.rollout" => "Let an agent update through, or held it back",
+        "device.group" => "Moved devices to a group",
+        "device.stopped" => "An agent had been stopped",
         "device.enroll" => "Enrolled a device",
         "device.revoke" => "Revoked a device",
         "device.token" => "Created an enrollment token",
@@ -62,6 +66,7 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
             "access.open",
             "content.open",
             "content.list",
+            "content.check",
             "content.search",
             "person.open",
             "person.export",
@@ -77,6 +82,9 @@ pub async fn audit(State(app): State<Arc<App>>, s: Session, Query(q): Query<Audi
             "user.password",
             "notify.change",
             "device.revoke",
+            "device.group",
+            "device.stopped",
+            "agent.rollout",
             "people.erase",
             "people.match",
         ],
@@ -152,11 +160,12 @@ struct Mine {
     prompt_chars: i32,
     response_chars: i32,
     content_ref: Option<String>,
+    blocked: bool,
 }
 
 async fn mine(app: &App, person: Uuid, limit: i64) -> Result<Vec<Mine>, Fail> {
     Ok(sqlx::query_as(
-        "SELECT i.occurred_at, i.service, i.kind, i.topic, i.prompt_chars, i.response_chars, i.content_ref
+        "SELECT i.occurred_at, i.service, i.kind, i.topic, i.prompt_chars, i.response_chars, i.content_ref, i.blocked
          FROM interactions i JOIN people p ON p.pseud = i.pseud WHERE p.id = $1
          ORDER BY i.occurred_at DESC LIMIT $2",
     )
@@ -185,7 +194,15 @@ pub async fn me(State(app): State<Arc<App>>, s: Session) -> Page {
         .catalog
         .services
         .iter()
-        .filter(|x| x.status != saiph_core::catalog::Status::Disabled)
+        .filter(|x| x.status != saiph_core::catalog::Status::Disabled && !x.blocked)
+        .map(|x| x.name.as_str())
+        .collect();
+    let kept_out: Vec<&str> = current
+        .policy
+        .catalog
+        .services
+        .iter()
+        .filter(|x| x.blocked)
         .map(|x| x.name.as_str())
         .collect();
     Ok(ui::page(
@@ -203,6 +220,12 @@ pub async fn me(State(app): State<Arc<App>>, s: Session) -> Page {
                 p { "Whatever looks like a password, key, email, phone number or card number is removed on your device, and again on arrival before anything is stored. This finds most of them, not all." }
                 p { "Uploaded files are not copied. If a service puts a document's text into your message, that text is treated like the rest of the message." }
                 p { "Text is deleted after " (current.backend.raw_days) " days, and the rest after " (current.backend.event_days) ". Your team sees totals only. Administrators and security can open your name and text after stating a reason; everything they view is logged with it." }
+                @if settings.block_secrets || !kept_out.is_empty() {
+                    h3 { "What is stopped" }
+                    @if settings.block_secrets { p { "A message with a password or key in it is not sent. You are told, and can send it again without." } }
+                    @if !kept_out.is_empty() { p { "These services are not available on company devices: " (kept_out.join(", ")) "." } }
+                    p { "What was stopped is recorded like everything else, marked as stopped." }
+                }
                 @if let Some(d) = &settings.disclosure {
                     p { "Basis: " (d.notice_reference) ", in effect from " (d.effective_from.format("%-d %B %Y")) "." @if let Some(url) = &d.notice_url { " " a href=(url) rel="noreferrer" { "Read the policy" } } }
                 }
@@ -222,7 +245,7 @@ pub async fn me(State(app): State<Arc<App>>, s: Session) -> Page {
                             @for r in &rows {
                                 tr {
                                     td { (ui::ago(r.occurred_at)) }
-                                    td { (name(&r.service)) }
+                                    td { (name(&r.service)) @if r.blocked { " " span class="tag" { "Stopped" } } }
                                     td { (r.topic.as_deref().map_or("–".into(), ui::topic)) }
                                     td class="num" { @if r.kind == "upload" { "File" } @else { (ui::number(r.prompt_chars.into())) } }
                                     td class="num" { (ui::number(r.response_chars.into())) }

@@ -1,246 +1,32 @@
-//! Devices, people, console accounts and the collection policy: what it takes
-//! to run the system, without showing usage.
+//! People, console accounts and the collection policy: what it takes to run the
+//! system, without showing usage.
 
 use super::{Done, Fail, Page, invalid, ui};
 use crate::{
     App, audit,
     auth::{self, Area, Role, Session},
-    bundle::{self, Platform},
     retention,
 };
 use axum::{
     Form,
     extract::{Path, Query, State},
-    http::header,
     response::{IntoResponse, Redirect, Response},
 };
 use chrono::{DateTime, NaiveDate, Utc};
 use maud::html;
-use saiph_core::{
-    model::AgentHealth,
-    policy::{Disclosure, ParseAt, WhenFull},
-};
+use saiph_core::policy::{Disclosure, Group, ParseAt, WhenFull};
 use serde::Deserialize;
 use serde_json::json;
-use sqlx::{FromRow, PgConnection, types::Json};
+use sqlx::{FromRow, PgConnection};
 use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Deserialize)]
 pub struct Flash {
-    done: Option<String>,
+    pub done: Option<String>,
 }
 
-const PSEUDONYMS: &str = "No usage is shown here, only what is needed to run the system.";
-
-#[derive(FromRow)]
-struct Device {
-    id: String,
-    hostname: String,
-    os: String,
-    status: String,
-    agent_version: String,
-    policy_version: i64,
-    health: Json<serde_json::Value>,
-    last_seen_at: Option<DateTime<Utc>>,
-}
-
-pub async fn devices(State(app): State<Arc<App>>, s: Session, Query(q): Query<Flash>) -> Page {
-    s.need(Area::Devices)?;
-    let newest = app.governance.current().policy.version as i64;
-    let rows: Vec<Device> = sqlx::query_as(
-        "SELECT id, hostname, os, status, agent_version, policy_version, health, last_seen_at
-         FROM devices ORDER BY status, last_seen_at ASC NULLS FIRST LIMIT 500",
-    )
-    .fetch_all(&app.db)
-    .await?;
-    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM devices")
-        .fetch_one(&app.db)
-        .await?;
-    let silent = |d: &Device| {
-        d.last_seen_at
-            .is_none_or(|t| Utc::now() - t > chrono::Duration::days(1))
-    };
-    Ok(ui::page(
-        &s,
-        "/devices",
-        "Devices",
-        PSEUDONYMS,
-        html! {
-            (ui::notice(q.done.as_deref()))
-            details class="gate" open[rows.is_empty()] {
-                summary { "Add devices" }
-                form method="post" action="/devices" class="stack" {
-                    p { "Creates a command that installs the agent on Linux or Windows. The same command works for as many devices as you allow." }
-                    (ui::field("What it is for", html! { input name="label" required maxlength="80" placeholder="Finance laptops, January" autocomplete="off"; }))
-                    div class="inline" {
-                        (ui::field("Number of devices", html! { input name="uses" type="number" min="1" max="5000" value="1" required; }))
-                        (ui::field("Valid for days", html! { input name="days" type="number" min="1" max="30" value="7" required; }))
-                    }
-                    button class="primary" { "Create install command" }
-                }
-            }
-            @if rows.is_empty() {
-                (ui::empty("No devices enrolled", "Create an install command above and run it on a managed device."))
-            } @else {
-                table class="rows" {
-                    caption { "Longest silent first" }
-                    thead { tr { th { "Device" } th { "Agent" } th { "State" } th { "Last seen" } th class="num" { "Waiting" } th class="num" { "Lost" } th { "Passed through" } th { "Change" } } }
-                    tbody {
-                        @for d in &rows {
-                            @let h: AgentHealth = serde_json::from_value(d.health.0.clone()).unwrap_or_default();
-                            tr {
-                                td { (d.hostname) div class="muted" { (d.os) ", " code { (d.id) } } }
-                                td { (d.agent_version) }
-                                td {
-                                    @if d.status == "revoked" { "Revoked" }
-                                    @else if silent(d) { span class="attention" { "Silent" } }
-                                    @else if d.policy_version < newest { "Policy " (d.policy_version) " of " (newest) }
-                                    @else { "Up to date" }
-                                }
-                                td { @match d.last_seen_at { Some(t) => (ui::ago(t)), None => "Never" } }
-                                td class="num" { (ui::number(h.buffered_events as i64)) }
-                                td class="num" { (ui::number(h.dropped_total as i64)) }
-                                td { @if h.pinned_hosts.is_empty() { "–" } @else { (h.pinned_hosts.join(", ")) } }
-                                td {
-                                    @if d.status == "active" {
-                                        details class="gate" {
-                                            summary { "Revoke" }
-                                            form method="post" action={ "/devices/" (d.id) "/revoke" } {
-                                                p { (d.hostname) " will stop recording and must enroll again to resume." }
-                                                button class="danger" { "Revoke this device" }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                @if total > rows.len() as i64 { p class="muted" { "Showing " (rows.len()) " of " (ui::number(total)) "." } }
-            }
-        },
-    ))
-}
-
-#[derive(Deserialize)]
-pub struct NewDevices {
-    label: String,
-    uses: i32,
-    days: i32,
-}
-
-pub async fn add_devices(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Form(f): Form<NewDevices>,
-) -> Page {
-    s.need(Area::Devices)?;
-    let token = auth::create_enroll_token(&app, &s.email, &f.label, f.uses, f.days)
-        .await
-        .map_err(invalid)?;
-    let mut ways = Vec::new();
-    for platform in Platform::ALL {
-        ways.push((
-            platform,
-            platform.available(&app),
-            platform.command(&app, &token)?,
-        ));
-    }
-    Ok(ui::page(
-        &s,
-        "/devices",
-        "Install the agent",
-        PSEUDONYMS,
-        html! {
-            p { "Works for " (ui::plural(f.uses.into(), "device", "devices")) " within " (ui::plural(f.days.into(), "day", "days")) ". Copy it now: it cannot be shown again. Anyone who has it can add a device." }
-            @for (platform, available, command) in &ways {
-                section {
-                    h2 { (platform.label()) }
-                    @if *available {
-                        p { @match platform {
-                            Platform::Linux => "Run in a terminal, on a 64-bit system with systemd:",
-                            Platform::Windows => "Run in PowerShell as administrator, on Windows 10 or later:",
-                        } }
-                        div class="copy" { pre { (command) } button type="button" data-copy { "Copy" } }
-                        form method="post" action="/devices/package" data-again {
-                            input type="hidden" name="token" value=(token);
-                            input type="hidden" name="platform" value=(platform.archive());
-                            button { "Download the package" }
-                            span class="muted" { " for Intune, Ansible or another deployment tool" }
-                        }
-                    } @else {
-                        p class="muted" { "This server has no agent for " (platform.label()) ". Put it at " code { (platform.file(&app).display()) } "." }
-                    }
-                }
-            }
-            section {
-                h2 { "Afterwards" }
-                p { "The device appears in the list within a minute. Open browsers need a restart before they are recorded." }
-                p { a href="/devices" { "Back to devices" } }
-            }
-        },
-    ))
-}
-
-#[derive(Deserialize)]
-pub struct Package {
-    token: String,
-    platform: String,
-}
-
-pub async fn package(
-    State(app): State<Arc<App>>,
-    s: Session,
-    Form(f): Form<Package>,
-) -> Result<Response, Fail> {
-    s.need(Area::Devices)?;
-    let platform = Platform::ALL
-        .into_iter()
-        .find(|p| p.archive() == f.platform)
-        .ok_or(Fail::NotFound)?;
-    if !bundle::token_valid(&app, &f.token).await? {
-        return Err(invalid("this command has expired. Create a new one"));
-    }
-    let data =
-        tokio::task::spawn_blocking(move || bundle::build(&app, platform, &f.token)).await??;
-    let name = format!(
-        "attachment; filename=\"saiph-agent-{}\"",
-        platform.archive()
-    );
-    let headers = [
-        (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-        (header::CONTENT_DISPOSITION, name),
-    ];
-    Ok((headers, data).into_response())
-}
-
-pub async fn revoke(State(app): State<Arc<App>>, s: Session, Path(id): Path<String>) -> Done {
-    s.need(Area::Devices)?;
-    let mut tx = app.db.begin().await?;
-    let changed =
-        sqlx::query("UPDATE devices SET status = 'revoked' WHERE id = $1 AND status = 'active'")
-            .bind(&id)
-            .execute(&mut *tx)
-            .await?;
-    if changed.rows_affected() == 0 {
-        return Err(Fail::NotFound);
-    }
-    audit::record(
-        &mut tx,
-        &app.keys,
-        audit::Action {
-            actor: &s.email,
-            action: "device.revoke",
-            target: &id,
-            reason: None,
-            detail: json!({}),
-        },
-    )
-    .await?;
-    tx.commit().await?;
-    Ok(Redirect::to("/devices?done=revoked"))
-}
+pub const PSEUDONYMS: &str = "No usage is shown here, only what is needed to run the system.";
 
 #[derive(FromRow)]
 struct Person {
@@ -792,7 +578,10 @@ pub async fn policy(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fla
         html! {
             (ui::notice(q.done.as_deref()))
             p class="state" {
-                @if p.may_capture(today) { strong { "Recording is on." } " Version " (current.policy.version) ", " (current.note) "." }
+                @if p.may_capture(today) {
+                    strong { "Recording is on" @if b.record_for != Group::Everyone { " for some devices" } "." }
+                    " Version " (current.policy.version) ", " (current.note) "."
+                }
                 @else if p.capture_enabled { strong { "Recording starts " (d.map_or(String::new(), |d| d.effective_from.format("%-d %B %Y").to_string())) "." } " That is when the notice to employees takes effect." }
                 @else { strong { "Recording is off." } " Fill in the notice to employees, then turn it on." }
             }
@@ -809,6 +598,7 @@ pub async fn policy(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fla
                     legend { "Recording" }
                     label class="check" { input type="checkbox" name="capture_enabled" value="1" checked[p.capture_enabled]; span { "Record use of the catalogued AI services" } }
                     label class="check" { input type="checkbox" name="exclude_personal" value="1" checked[p.exclude_personal_accounts]; span { "For personal accounts, count usage but record no text" } }
+                    (ui::select("Which devices record", "record_for", b.record_for.as_str(), "everyone", &REACH))
                     (ui::field_with_help("Where text is parsed", "On the device, only the new turn is sent. In the backend, the redacted thread is sent and a parser fix applies to it at once.", html! {
                         select name="parse_at" {
                             option value="backend" selected[p.parse_at == ParseAt::Backend] { "In the backend" }
@@ -821,6 +611,12 @@ pub async fn policy(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fla
                             option value="stop_capturing" selected[p.when_full == WhenFull::StopCapturing] { "Stop recording" }
                         }
                     }))
+                }
+                fieldset {
+                    legend { "Blocking" }
+                    p { "Works while recording is on. The person is told what was stopped and why. To keep people from a whole service, block it under " a href="/services" { "AI services" } "." }
+                    label class="check" { input type="checkbox" name="block_secrets" value="1" checked[p.block_secrets]; span { "Stop messages and files that contain a password or key" } }
+                    (ui::select("Which devices block", "block_for", b.block_for.as_str(), "everyone", &REACH))
                 }
                 fieldset {
                     legend { "Keeping and showing" }
@@ -844,6 +640,13 @@ pub async fn policy(State(app): State<Arc<App>>, s: Session, Query(q): Query<Fla
     ))
 }
 
+/// How far a change reaches. Devices are put into groups under Devices.
+const REACH: [(&str, &str); 3] = [
+    ("pilot", "Only the pilot group"),
+    ("early", "The pilot and early groups"),
+    ("everyone", "All devices"),
+];
+
 #[derive(Deserialize)]
 pub struct PolicyForm {
     notice_reference: String,
@@ -852,6 +655,10 @@ pub struct PolicyForm {
     dpia_reference: String,
     capture_enabled: Option<String>,
     exclude_personal: Option<String>,
+    block_secrets: Option<String>,
+    /// Without these two, what was chosen before stays.
+    record_for: Option<String>,
+    block_for: Option<String>,
     parse_at: String,
     when_full: String,
     raw_days: i32,
@@ -890,8 +697,12 @@ pub async fn save_policy(
     if f.note.trim().chars().count() < 5 {
         return Err(invalid("say what changed and why"));
     }
+    let reach = |chosen: &Option<String>| chosen.as_deref().and_then(Group::parse);
     app.governance
         .publish(&app.db, &s.email, f.note.trim(), |d| {
+            d.backend.record_for = reach(&f.record_for).unwrap_or(d.backend.record_for);
+            d.backend.block_for = reach(&f.block_for).unwrap_or(d.backend.block_for);
+            d.settings.block_secrets = f.block_secrets.is_some();
             d.settings.disclosure = disclosure;
             d.settings.capture_enabled = f.capture_enabled.is_some();
             d.settings.exclude_personal_accounts = f.exclude_personal.is_some();

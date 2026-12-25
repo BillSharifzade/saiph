@@ -29,7 +29,7 @@ if (Test-Path $root) {
     $thumbprint = (New-Object Security.Cryptography.X509Certificates.X509Certificate2 $root).Thumbprint
     Remove-Item "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue
 }
-foreach ($service in 'SaiphAgent', 'SaiphOwner') {
+foreach ($service in 'SaiphUpdate', 'SaiphAgent', 'SaiphOwner') {
     if (Get-Service $service -ErrorAction SilentlyContinue) {
         Stop-Service $service
         sc.exe delete $service | Out-Null

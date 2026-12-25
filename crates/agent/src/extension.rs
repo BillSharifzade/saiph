@@ -13,6 +13,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use hyper::{
+    HeaderMap,
+    header::{HeaderName, HeaderValue, USER_AGENT},
+};
 use rcgen::{KeyPair, PKCS_ECDSA_P256_SHA256, PublicKeyData, SigningKey};
 use saiph_core::{catalog::WEBSOCKET, crypto::sha256};
 use serde::{Deserialize, Deserializer};
@@ -31,6 +35,7 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 pub const UPDATES: &str = "/extension/updates.xml";
 pub const PACKAGE: &str = "/extension/saiph.crx";
 pub const REPORTS: &str = "/extension/reports";
+pub const QUESTIONS: &str = "/extension/questions";
 
 pub struct Extension {
     key: KeyPair,
@@ -80,14 +85,21 @@ impl Extension {
     }
 
     /// Goes up with every policy, because the pages it runs on follow the
-    /// catalog, and with every agent.
+    /// catalog, with every agent, and when a device moves to a group in which
+    /// messages are checked.
     fn version(active: Option<&Active>) -> String {
         let number = |text: &str| text.parse::<u64>().unwrap_or_default();
         let mut parts = crate::VERSION.split(['.', '-']).map(number);
         let mut next = || parts.next().unwrap_or_default();
         let agent = next() * 10_000 + next() * 100 + next();
         let policy = active.map_or(0, |a| a.policy.version);
-        format!("{agent}.{}.{}", policy >> 16, policy & 0xffff)
+        let asks = active.is_some_and(|a| a.policy.settings.block_secrets);
+        format!(
+            "{agent}.{}.{}.{}",
+            policy >> 16,
+            policy & 0xffff,
+            u8::from(asks)
+        )
     }
 
     pub fn updates(&self, active: Option<&Active>) -> String {
@@ -115,7 +127,8 @@ impl Extension {
             .map(|m| json!({"hosts": m.hosts, "methods": m.methods, "paths": m.paths}))
             .collect();
         let limit = active.map_or(0, |a| a.policy.settings.max_body_bytes);
-        let settings = json!({"limit": limit, "watch": watch}).to_string();
+        let ask = active.is_some_and(|a| a.policy.settings.block_secrets);
+        let settings = json!({"limit": limit, "watch": watch, "ask": ask}).to_string();
 
         let script = |file: &str, world: &str| {
             json!({
@@ -139,7 +152,11 @@ impl Extension {
             "background": {"service_worker": "relay.js"},
             "content_scripts": scripts,
         });
-        let agent = json!(format!("{}{REPORTS}", self.address)).to_string();
+        let agent = json!({
+            "reports": format!("{}{REPORTS}", self.address),
+            "questions": format!("{}{QUESTIONS}", self.address),
+        })
+        .to_string();
         let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
         for (name, text) in [
             ("manifest.json", manifest.to_string()),
@@ -199,6 +216,39 @@ fn from_base64<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
     BASE64
         .decode(text.as_ref())
         .map_err(serde::de::Error::custom)
+}
+
+/// Where a request went: its host, and its path with the query.
+pub fn place(url: &url::Url) -> (String, String) {
+    let host = url.host_str().unwrap_or_default().to_owned();
+    let target = match url.query() {
+        Some(query) => format!("{}?{query}", url.path()),
+        None => url.path().to_owned(),
+    };
+    (host, target)
+}
+
+pub fn headers(given: &BTreeMap<String, String>, browser: Option<HeaderValue>) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    for (name, value) in given {
+        if let (Ok(name), Ok(value)) = (name.parse::<HeaderName>(), value.parse()) {
+            headers.insert(name, value);
+        }
+    }
+    if let Some(browser) = browser {
+        headers.insert(USER_AGENT, browser);
+    }
+    headers
+}
+
+/// A message that a page is about to send.
+#[derive(Deserialize)]
+pub struct Question {
+    pub url: url::Url,
+    pub method: String,
+    pub headers: BTreeMap<String, String>,
+    #[serde(deserialize_with = "from_base64")]
+    pub request: Vec<u8>,
 }
 
 /// What the page saw.

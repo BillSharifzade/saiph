@@ -27,7 +27,9 @@ $data = Join-Path $env:ProgramData 'Saiph'
 $exe = Join-Path $program 'saiph-agent.exe'
 $account = 'NT SERVICE\SaiphAgent'
 $services = 'SaiphAgent', 'SaiphOwner'
-if (-not $Gateway) { $Gateway = (Get-Content -Raw "$PSScriptRoot\gateway.txt").Trim() }
+# An update has no such file, and the device keeps the address it has.
+if (-not $Gateway -and (Test-Path "$PSScriptRoot\gateway.txt")) { $Gateway = (Get-Content -Raw "$PSScriptRoot\gateway.txt").Trim() }
+if (-not $Gateway -and -not (Test-Path "$data\agent.toml")) { throw 'Give the address of the gateway with -Gateway.' }
 
 if ((Get-AuthenticodeSignature "$PSScriptRoot\saiph-agent.exe").Status -ne 'Valid') {
     if ($RequireSignature) { throw 'saiph-agent.exe has no valid signature.' }
@@ -35,13 +37,28 @@ if ((Get-AuthenticodeSignature "$PSScriptRoot\saiph-agent.exe").Status -ne 'Vali
 }
 Get-Service $services -ErrorAction SilentlyContinue | Stop-Service
 New-Item -ItemType Directory -Force $program, $data, "$data\state" | Out-Null
+# The program that installs an update is this one, and a running program can be
+# renamed but not replaced. A new name each time, because going back from an
+# update that failed happens while the first one is still running.
+Remove-Item "$program\*.old" -Force -ErrorAction SilentlyContinue
+if (Test-Path $exe) { Move-Item $exe "$exe.$([guid]::NewGuid().ToString('N')).old" }
 Copy-Item "$PSScriptRoot\saiph-agent.exe" $exe -Force
 Copy-Item "$PSScriptRoot\uninstall.ps1" $program -Force
-Copy-Item "$PSScriptRoot\gateway-ca.pem" $data -Force
+Copy-Item "$PSScriptRoot\release.json" $program -Force
+# Kept to go back to, if a later update does not work.
+$package = Join-Path $program 'package'
+if ($PSScriptRoot -ne $package) {
+    if (Test-Path $package) { Remove-Item -Recurse -Force $package }
+    New-Item -ItemType Directory $package | Out-Null
+    foreach ($file in 'saiph-agent.exe', 'install.ps1', 'uninstall.ps1', 'release.json') { Copy-Item "$PSScriptRoot\$file" $package }
+}
 
-# A literal string, because Windows paths contain backslashes.
-$toml = "gateway = '$Gateway'`ngateway_ca = '$data\gateway-ca.pem'`n"
-[IO.File]::WriteAllText("$data\agent.toml", $toml)
+if ($Gateway) {
+    Copy-Item "$PSScriptRoot\gateway-ca.pem" $data -Force
+    # A literal string, because Windows paths contain backslashes.
+    $toml = "gateway = '$Gateway'`ngateway_ca = '$data\gateway-ca.pem'`n"
+    [IO.File]::WriteAllText("$data\agent.toml", $toml)
+}
 
 if (-not (Get-Service SaiphAgent -ErrorAction SilentlyContinue)) {
     New-Service -Name SaiphAgent -BinaryPathName "`"$exe`" service" -StartupType Automatic `
@@ -58,6 +75,16 @@ if (-not (Get-Service SaiphOwner -ErrorAction SilentlyContinue)) {
         -Description 'Tells the Saiph agent which account a program belongs to.' | Out-Null
 }
 sc.exe privs SaiphOwner SeChangeNotifyPrivilege | Out-Null
+# Installs updates, which the agent has no rights to do. It runs only when the
+# agent starts it, and takes only what the company has signed.
+if (-not (Get-Service SaiphUpdate -ErrorAction SilentlyContinue)) {
+    New-Service -Name SaiphUpdate -BinaryPathName "`"$exe`" update-service" -StartupType Manual `
+        -DisplayName 'Saiph agent: updates' `
+        -Description 'Installs updates of the Saiph agent that the company has signed.' | Out-Null
+}
+$sid = (New-Object Security.Principal.NTAccount $account).Translate([Security.Principal.SecurityIdentifier]).Value
+sc.exe sdset SaiphUpdate "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)(A;;LCRP;;;$sid)" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw 'Setting permissions on the service SaiphUpdate failed.' }
 foreach ($service in $services) {
     sc.exe failure $service reset= 86400 actions= restart/5000/restart/30000/restart/60000 | Out-Null
     sc.exe failureflag $service 1 | Out-Null
@@ -65,7 +92,8 @@ foreach ($service in $services) {
 
 # An update keeps the identity this device already has. Enrolling before the
 # permissions are set lets the administrator write the state.
-if (-not (Test-Path "$data\state\device.json")) {
+$new = -not (Test-Path "$data\state\device.json")
+if ($new) {
     if (-not $Token) { $Token = (Get-Content -Raw "$PSScriptRoot\enroll-token").Trim() }
     $env:SAIPH_ENROLL_TOKEN = $Token
     & $exe enroll
@@ -81,9 +109,17 @@ if ($LASTEXITCODE -ne 0) { throw "Setting permissions on $data failed." }
 icacls "$data\state" /inheritance:r /grant '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "${account}:(OI)(CI)M" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "Setting permissions on $data\state failed." }
 
-# Edge, Chrome and most programs use this store. Firefox is told to.
+# Edge, Chrome and most programs use this store. Firefox is told to. This
+# certificate and the key for updates come from the enrollment only: the agent
+# can write where they are kept, so a later copy could have been tampered with.
 $root = Join-Path $program 'interception-root.pem'
-Copy-Item "$data\state\interception-root.pem" $root -Force
+if ($new -or -not (Test-Path $root)) { Copy-Item "$data\state\interception-root.pem" $root -Force }
+$key = Join-Path $program 'release-key'
+if ($new -or -not (Test-Path $key)) {
+    $value = & $exe release-key
+    if ($LASTEXITCODE -ne 0) { throw 'The key for updates could not be read.' }
+    [IO.File]::WriteAllText($key, $value)
+}
 Import-Certificate $root -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
 $firefox = 'HKLM:\SOFTWARE\Policies\Mozilla\Firefox\Certificates'
 if (-not (Test-Path $firefox)) { New-Item -Force $firefox | Out-Null }

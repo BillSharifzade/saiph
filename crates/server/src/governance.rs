@@ -11,7 +11,7 @@ use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
 use saiph_core::{
     catalog::{Catalog, CompiledCatalog},
-    policy::{Policy, Settings, SignedPolicy},
+    policy::{Group, Policy, Settings, SignedPolicy},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -30,6 +30,11 @@ pub struct Backend {
     /// The company's own words to look for.
     #[serde(default)]
     pub terms: Vec<Term>,
+    /// Which devices record at all, and which ones also block.
+    #[serde(default)]
+    pub record_for: Group,
+    #[serde(default)]
+    pub block_for: Group,
 }
 
 impl Default for Backend {
@@ -39,6 +44,8 @@ impl Default for Backend {
             event_days: 395,
             min_cohort: 5,
             terms: vec![],
+            record_for: Group::Everyone,
+            block_for: Group::Everyone,
         }
     }
 }
@@ -72,14 +79,49 @@ impl Document {
     }
 }
 
+/// The policy as one group of devices gets it.
+pub struct Copy {
+    pub policy: Policy,
+    pub signed: SignedPolicy,
+    /// Host names whose connections these devices may open.
+    pub hosts: Vec<String>,
+}
+
+impl Copy {
+    fn of(policy: &Policy, backend: &Backend, group: Group, keys: &Keys) -> Result<Self> {
+        let mut policy = policy.clone();
+        policy.group = group;
+        policy.settings.capture_enabled &= group <= backend.record_for;
+        if group > backend.block_for {
+            policy.settings.block_secrets = false;
+            for service in &mut policy.catalog.services {
+                service.blocked = false;
+            }
+        }
+        let catalog = CompiledCatalog::new(policy.catalog.clone())?;
+        Ok(Self {
+            signed: SignedPolicy::sign(&policy, &keys.policy),
+            hosts: catalog.host_patterns().map(str::to_owned).collect(),
+            policy,
+        })
+    }
+}
+
 pub struct Current {
+    /// As it was published, before anything is held back from a group.
     pub policy: Policy,
     pub backend: Backend,
-    pub signed: SignedPolicy,
+    copies: [Copy; 3],
     pub catalog: CompiledCatalog,
     pub terms: Terms,
     pub note: String,
     pub created_by: String,
+}
+
+impl Current {
+    pub fn copy(&self, group: Group) -> &Copy {
+        &self.copies[group as usize]
+    }
 }
 
 type Row = (
@@ -202,11 +244,17 @@ async fn read(db: &PgPool, keys: &Keys) -> Result<Current> {
     let policy = Policy {
         version: version as u64,
         issued_at,
+        group: Group::Everyone,
         settings: settings.0,
         catalog: catalog.0,
     };
+    let copy = |group| Copy::of(&policy, &backend, group, keys);
     Ok(Current {
-        signed: SignedPolicy::sign(&policy, &keys.policy),
+        copies: [
+            copy(Group::Pilot)?,
+            copy(Group::Early)?,
+            copy(Group::Everyone)?,
+        ],
         catalog: CompiledCatalog::new(policy.catalog.clone())?,
         terms: Terms::new(&backend.terms)?,
         policy,

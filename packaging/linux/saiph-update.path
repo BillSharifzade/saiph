@@ -1,0 +1,8 @@
+[Unit]
+Description=Saiph agent: starts the updater when the agent has fetched an update
+
+[Path]
+PathChanged=/var/lib/saiph/update/release.json
+
+[Install]
+WantedBy=multi-user.target

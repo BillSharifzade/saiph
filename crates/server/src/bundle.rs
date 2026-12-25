@@ -4,9 +4,10 @@
 use crate::App;
 use anyhow::{Context, Result, ensure};
 use saiph_core::crypto::sha256_hex;
+use serde_json::json;
 use std::{
     io::{Cursor, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 use zip::write::SimpleFileOptions;
 
@@ -25,6 +26,14 @@ impl Platform {
         match self {
             Self::Linux => "Linux",
             Self::Windows => "Windows",
+        }
+    }
+
+    /// How agents name it.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Linux => "linux",
+            Self::Windows => "windows",
         }
     }
 
@@ -60,16 +69,16 @@ impl Platform {
         }
     }
 
-    pub fn file(self, app: &App) -> PathBuf {
+    pub fn file(self, agent_dir: &Path) -> PathBuf {
         let directory = match self {
             Self::Linux => "linux-x86_64",
             Self::Windows => "windows-x86_64",
         };
-        app.config.agent_dir.join(directory).join(self.program())
+        agent_dir.join(directory).join(self.program())
     }
 
     pub fn available(self, app: &App) -> bool {
-        self.file(app).is_file()
+        self.file(&app.config.agent_dir).is_file()
     }
 }
 
@@ -89,78 +98,90 @@ struct File {
     executable: bool,
 }
 
-fn files(app: &App, platform: Platform, token: &str) -> Result<Vec<File>> {
-    let program = platform.file(app);
+fn file(name: &'static str, data: &str, executable: bool) -> File {
+    File {
+        name,
+        data: data.as_bytes().to_vec(),
+        executable,
+    }
+}
+
+/// The files that are the same on every device, and the id they have
+/// together.
+fn program(agent_dir: &Path, platform: Platform) -> Result<(String, Vec<File>)> {
+    let program = platform.file(agent_dir);
     let program = std::fs::read(&program)
         .with_context(|| format!("reading the agent program {}", program.display()))?;
+    let mut all = vec![File {
+        name: platform.program(),
+        data: program,
+        executable: true,
+    }];
+    macro_rules! packaged {
+        ($folder:literal, $($name:literal $executable:literal),*) => {
+            all.extend([$(file(
+                $name,
+                include_str!(concat!("../../../packaging/", $folder, "/", $name)),
+                $executable,
+            )),*])
+        };
+    }
+    match platform {
+        Platform::Linux => packaged!(
+            "linux",
+            "install.sh" true,
+            "uninstall.sh" true,
+            "saiph-agent.service" false,
+            "saiph-update.service" false,
+            "saiph-update.path" false,
+            "redirect.nft" false,
+            "ca-environment.sh" false
+        ),
+        Platform::Windows => packaged!(
+            "windows",
+            "install.ps1" false,
+            "uninstall.ps1" false
+        ),
+    }
+    let version = crate::releases::VERSION;
+    let mut names = vec![version.to_owned()];
+    names.extend(
+        all.iter()
+            .map(|f| format!("{} {}", f.name, sha256_hex(&f.data))),
+    );
+    let id = sha256_hex(names.join("\n").as_bytes())[..16].to_owned();
+    let release = json!({ "id": id, "version": version }).to_string();
+    all.push(file("release.json", &release, false));
+    Ok((id, all))
+}
+
+/// What replaces an installed agent. The settings of the device stay.
+pub fn update(agent_dir: &Path, platform: Platform) -> Result<(String, Vec<u8>)> {
+    let (id, files) = program(agent_dir, platform)?;
+    Ok((id, zipped(&files)?))
+}
+
+fn files(app: &App, platform: Platform, token: &str) -> Result<Vec<File>> {
     let gateway = app.config.device_gateway();
     // The value goes between quotes in a file read as root.
     ensure!(
         !gateway.contains(['"', '\'', '\\', '\n']),
         "the gateway address has characters that do not belong in one"
     );
-    let file = |name, data: &str, executable| File {
-        name,
-        data: data.as_bytes().to_vec(),
-        executable,
-    };
-    let mut all = vec![
-        File {
-            name: platform.program(),
-            data: program,
-            executable: true,
-        },
+    let (_, mut all) = program(&app.config.agent_dir, platform)?;
+    all.extend([
         file("gateway-ca.pem", &app.keys.gateway_ca_pem, false),
         file("enroll-token", token, false),
-    ];
-    match platform {
-        Platform::Linux => all.extend([
-            file(
-                "agent.toml",
-                &include_str!("../../../packaging/linux/agent.toml")
-                    .replace("https://saiph-gateway.example.com:8443", &gateway),
-                false,
-            ),
-            file(
-                "install.sh",
-                include_str!("../../../packaging/linux/install.sh"),
-                true,
-            ),
-            file(
-                "uninstall.sh",
-                include_str!("../../../packaging/linux/uninstall.sh"),
-                true,
-            ),
-            file(
-                "saiph-agent.service",
-                include_str!("../../../packaging/linux/saiph-agent.service"),
-                false,
-            ),
-            file(
-                "redirect.nft",
-                include_str!("../../../packaging/linux/redirect.nft"),
-                false,
-            ),
-            file(
-                "ca-environment.sh",
-                include_str!("../../../packaging/linux/ca-environment.sh"),
-                false,
-            ),
-        ]),
-        Platform::Windows => all.extend([
-            file("gateway.txt", &gateway, false),
-            file(
-                "install.ps1",
-                include_str!("../../../packaging/windows/install.ps1"),
-                false,
-            ),
-            file(
-                "uninstall.ps1",
-                include_str!("../../../packaging/windows/uninstall.ps1"),
-                false,
-            ),
-        ]),
-    }
+    ]);
+    all.push(match platform {
+        Platform::Linux => file(
+            "agent.toml",
+            &include_str!("../../../packaging/linux/agent.toml")
+                .replace("https://saiph-gateway.example.com:8443", &gateway),
+            false,
+        ),
+        Platform::Windows => file("gateway.txt", &gateway, false),
+    });
     Ok(all)
 }
 
@@ -182,13 +203,15 @@ pub fn build(app: &App, platform: Platform, token: &str) -> Result<Vec<u8>> {
             }
             Ok(archive.into_inner()?.finish()?)
         }
-        Platform::Windows => {
-            let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
-            for f in &files {
-                archive.start_file(format!("{FOLDER}/{}", f.name), SimpleFileOptions::default())?;
-                archive.write_all(&f.data)?;
-            }
-            Ok(archive.finish()?.into_inner())
-        }
+        Platform::Windows => zipped(&files),
     }
+}
+
+fn zipped(files: &[File]) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for f in files {
+        archive.start_file(format!("{FOLDER}/{}", f.name), SimpleFileOptions::default())?;
+        archive.write_all(&f.data)?;
+    }
+    Ok(archive.finish()?.into_inner())
 }

@@ -2,6 +2,7 @@
 //! service manager can bring it back clean.
 
 use crate::{
+    alive,
     buffer::Buffer,
     capture::{self, Recorder},
     config::{Config, create_private_dir},
@@ -10,10 +11,11 @@ use crate::{
     identity::Identity,
     proxy::Proxy,
     state::State,
+    update,
     upstream::{Upstream, UpstreamOptions},
 };
 use anyhow::{Context, Result, bail};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Instant};
 use tokio::{net::TcpListener, sync::Notify, task::JoinSet};
 
@@ -40,6 +42,9 @@ impl Agent {
             counters: recorder.counters.clone(),
             started: Instant::now(),
             beating: tokio::sync::Mutex::default(),
+            contact: ArcSwapOption::empty(),
+            release: update::installed(&config.install_dir).unwrap_or_default(),
+            stopped: ArcSwapOption::from_pointee(alive::stopped(&config.state_dir)),
             config: config.clone(),
         });
         if let Err(e) = control.restore() {
@@ -84,6 +89,8 @@ impl Agent {
             let control = control.clone();
             async move { control.send_loop(wake).await }
         });
+        let state_dir = config.state_dir.clone();
+        modules.spawn(async move { alive::note(&state_dir).await });
         #[cfg(target_os = "linux")]
         modules.spawn(watchdog(config.listen));
         tracing::info!(listen = %config.listen, version = crate::VERSION, "agent started");

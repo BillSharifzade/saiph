@@ -8,15 +8,16 @@ use crate::{
     identity::{Identity, hostname, os_name},
     intercept_ca::InterceptCa,
     state::{Active, State},
+    update::{self, Installed},
 };
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use hyper::StatusCode;
 use saiph_core::{
     catalog::{CompiledCatalog, Status},
     crypto,
-    model::AgentHealth,
-    policy::{Policy, SignedPolicy},
+    model::{AgentHealth, Stopped},
+    policy::{Policy, SignedPolicy, SignedRelease},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -36,6 +37,9 @@ const MAX_BACKOFF: Duration = Duration::from_secs(300);
 pub struct HeartbeatAnswer {
     /// Present when the backend has a newer policy than the agent reported.
     pub policy: Option<SignedPolicy>,
+    /// A newer agent that this device may install.
+    #[serde(default)]
+    pub update: Option<SignedRelease>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +58,11 @@ pub struct StatusReport {
     pub services: Vec<String>,
     pub notice_reference: Option<String>,
     pub notice_url: Option<String>,
+    /// The installed release, and when it last reached the backend.
+    #[serde(default)]
+    pub release: String,
+    #[serde(default)]
+    pub contact: Option<chrono::DateTime<chrono::Utc>>,
     pub updated_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -67,6 +76,10 @@ pub struct Control {
     pub started: Instant,
     /// Heartbeats replace files and certificates, so only one may run.
     pub beating: tokio::sync::Mutex<()>,
+    pub contact: ArcSwapOption<chrono::DateTime<chrono::Utc>>,
+    pub release: Installed,
+    /// Found at the start, and reported until the next one.
+    pub stopped: ArcSwapOption<Stopped>,
 }
 
 impl Control {
@@ -138,8 +151,10 @@ impl Control {
     }
 
     async fn exchange(&self) -> Result<()> {
-        let version = |a: &Option<Arc<Active>>| a.as_ref().map_or(0, |a| a.policy.version);
-        let current = version(&self.state.active.load());
+        let active = self.state.active.load_full();
+        let current = active.as_ref().map_or(0, |a| a.policy.version);
+        let group = active.as_ref().map(|a| a.policy.group);
+        let install_dir = &self.config.install_dir;
         let answer: HeartbeatAnswer = self
             .gateway
             .load()
@@ -155,15 +170,22 @@ impl Control {
                     captured_total: self.counters.captured.load(Relaxed),
                     dropped_total: self.counters.dropped.load(Relaxed),
                     pinned_hosts: self.state.pins.hosts(),
+                    policy_group: group,
+                    updates_as: update::platform(install_dir).into(),
+                    release: self.release.id.clone(),
+                    failed_update: update::failed(install_dir),
+                    stopped: self.stopped.load().as_deref().cloned(),
                 },
             )
             .await?;
+        self.contact.store(Some(Arc::new(chrono::Utc::now())));
 
         let newer = match answer.policy {
             Some(signed) => {
                 let policy = signed.open(&self.identity.load().policy_public_key)?;
                 // Replaying an old policy must not undo a newer one.
-                (policy.version > current).then_some((policy, signed))
+                let moved = policy.version == current && Some(policy.group) != group;
+                (policy.version > current || moved).then_some((policy, signed))
             }
             None => None,
         };
@@ -176,6 +198,14 @@ impl Control {
                 tracing::info!(version, "policy applied");
             }
             None => self.renew_certificates().await?,
+        }
+        if let Some(offer) = answer.update {
+            let (gateway, key) = (self.gateway.load(), self.identity.load());
+            let taken = update::take(&self.config, &gateway, &key.policy_public_key, &offer).await;
+            // The agent in use works, so this is no reason to hurry.
+            if let Err(e) = taken {
+                tracing::warn!("update: {e:#}");
+            }
         }
         Ok(())
     }
@@ -250,6 +280,8 @@ impl Control {
                 .collect(),
             notice_reference: notice.map(|n| n.notice_reference.clone()),
             notice_url: notice.and_then(|n| n.notice_url.clone()),
+            release: self.release.id.clone(),
+            contact: self.contact.load().as_deref().copied(),
             updated_at: chrono::Utc::now(),
         };
         write_public(

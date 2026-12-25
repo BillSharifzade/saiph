@@ -4,9 +4,10 @@
 set -eu
 [ "$(id -u)" = 0 ] || { echo "uninstall: run this as root" >&2; exit 1; }
 
-systemctl disable --now saiph-agent 2>/dev/null || true
+systemctl disable --now saiph-update.path saiph-agent 2>/dev/null || true
 nft delete table inet saiph 2>/dev/null || true
-rm -f /etc/systemd/system/saiph-agent.service /etc/profile.d/saiph-ca.sh /usr/bin/saiph-agent
+rm -f /etc/systemd/system/saiph-agent.service /etc/systemd/system/saiph-update.service \
+	/etc/systemd/system/saiph-update.path /etc/profile.d/saiph-ca.sh /usr/bin/saiph-agent
 systemctl daemon-reload
 
 rm -f /usr/local/share/ca-certificates/saiph.crt /etc/ca-certificates/trust-source/anchors/saiph.crt \

@@ -32,6 +32,7 @@ axum = "0.8"
 base64.workspace = true
 chrono.workspace = true
 flate2 = "1"
+hex.workspace = true
 tar = { version = "0.4", default-features = false }
 url.workspace = true
 zip = { version = "7", default-features = false, features = ["deflate"] }

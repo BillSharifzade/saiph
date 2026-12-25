@@ -31,6 +31,19 @@ pub struct Config {
     /// World-readable summary behind `saiph-agent status`.
     #[serde(default = "default_status_file")]
     pub status_file: PathBuf,
+    /// Where the installer keeps what updates need. Not a setting: on Windows
+    /// the agent can write to the file that this is read from.
+    #[serde(skip, default = "default_install_dir")]
+    pub install_dir: PathBuf,
+}
+
+fn default_install_dir() -> PathBuf {
+    if !cfg!(windows) {
+        return "/usr/share/saiph".into();
+    }
+    let program = std::env::current_exe().ok();
+    let folder = program.as_deref().and_then(Path::parent);
+    folder.map_or(r"C:\Program Files\Saiph".into(), Path::to_owned)
 }
 
 fn default_state_dir() -> PathBuf {

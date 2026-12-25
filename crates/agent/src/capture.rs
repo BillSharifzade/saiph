@@ -2,6 +2,7 @@
 //! a redacted envelope. Traffic never waits for any of this.
 
 use crate::{
+    block::{Held, Why},
     buffer::{Buffer, Pushed},
     state::Active,
     upload,
@@ -104,6 +105,7 @@ pub struct Pending {
     pub response_type: String,
     pub response_encoding: String,
     finished: bool,
+    blocked: Option<Why>,
     recorder: Recorder,
 }
 
@@ -117,6 +119,7 @@ pub struct Finished {
     response_type: String,
     response_encoding: String,
     finished: bool,
+    blocked: Option<Why>,
 }
 
 #[derive(Clone)]
@@ -150,8 +153,21 @@ impl Recorder {
             response_type: String::new(),
             response_encoding: String::new(),
             finished: false,
+            blocked: None,
             recorder: self.clone(),
         }
+    }
+
+    /// Something the agent did not let through.
+    pub fn stopped(&self, head: Head, why: Why, request: &[u8]) {
+        let mut pending = self.follow(head);
+        pending.sent(request);
+        pending.status = match why {
+            Why::Service => 403,
+            Why::Secret => 400,
+        };
+        pending.blocked = Some(why);
+        pending.finished = true;
     }
 }
 
@@ -188,7 +204,7 @@ impl Pending {
 }
 
 impl Pending {
-    pub fn request_body(&self, inner: Incoming) -> RequestTee {
+    pub fn request_body(&self, inner: Held) -> RequestTee {
         RequestTee {
             inner,
             copy: self.request.clone(),
@@ -227,6 +243,7 @@ impl Drop for Pending {
             response_type: std::mem::take(&mut self.response_type),
             response_encoding: std::mem::take(&mut self.response_encoding),
             finished: self.finished,
+            blocked: self.blocked,
         };
         if self.recorder.queue.try_send(done).is_err() {
             self.recorder.counters.dropped.fetch_add(1, Relaxed);
@@ -235,7 +252,7 @@ impl Drop for Pending {
 }
 
 pub struct RequestTee {
-    inner: Incoming,
+    inner: Held,
     copy: Arc<Mutex<Copied>>,
 }
 
@@ -341,15 +358,20 @@ fn envelope(done: Finished) -> Option<Envelope> {
     let Finished { head, .. } = done;
     let settings = &head.active.policy.settings;
     let request = done.request.lock().unwrap_or_else(|e| e.into_inner());
+    let whole_service = done.blocked == Some(Why::Service);
     // Nothing left the device, for example because the host was unreachable.
-    if request.data.is_empty() {
+    if request.data.is_empty() && !whole_service {
         return None;
     }
     let truncated = request.cut || done.response.cut || !done.finished;
 
-    let payload = if head.personal {
+    let payload = if head.personal || whole_service {
+        let reason = match whole_service {
+            true => "blocked_service",
+            false => "personal_account",
+        };
         Payload::MetadataOnly {
-            reason: "personal_account".into(),
+            reason: reason.into(),
         }
     } else if head.kind == MatchKind::Upload {
         let body = decode(&head.request_encoding, &request.data, usize::MAX);
@@ -390,6 +412,7 @@ fn envelope(done: Finished) -> Option<Envelope> {
         truncated,
         policy_version: head.active.policy.version,
         agent_version: crate::VERSION.into(),
+        blocked: done.blocked.is_some(),
         payload,
     })
 }
@@ -428,7 +451,7 @@ fn chat(head: &Head, sent: String, response_type: &str, answered: String, cut: b
 }
 
 /// Undoes `Content-Encoding`. A cut-off stream yields what it held so far.
-fn decode(encoding: &str, data: &[u8], limit: usize) -> Vec<u8> {
+pub fn decode(encoding: &str, data: &[u8], limit: usize) -> Vec<u8> {
     let mut out = data.to_vec();
     // Encodings are listed in the order they were applied.
     for name in encoding.rsplit(',').map(str::trim) {

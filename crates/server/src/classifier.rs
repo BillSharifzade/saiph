@@ -106,6 +106,9 @@ impl Model {
             return Ok(base);
         }
         let key = sha256_hex(format!("{}\0{text}", self.config.model).as_bytes());
+        if !chosen(&key, self.config.share) {
+            return Ok(base);
+        }
         let known: Option<Json<Value>> =
             sqlx::query_scalar("SELECT result FROM classifications WHERE content_hash = $1")
                 .bind(&key)
@@ -135,6 +138,12 @@ impl Model {
         };
         Ok(merge(base, &labels))
     }
+}
+
+/// Decided by the text itself, so a repeated one is always treated the same.
+fn chosen(hash: &str, share: u8) -> bool {
+    let number = u64::from_str_radix(&hash[..12], 16).unwrap_or_default();
+    number % 100 < u64::from(share)
 }
 
 /// Takes only labels that exist; a model may invent others.
@@ -177,6 +186,16 @@ impl Classifier for Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_share_of_texts_is_a_share() {
+        let read = |share| {
+            let texts = (0..5000).map(|i| sha256_hex(format!("text {i}").as_bytes()));
+            texts.filter(|h| chosen(h, share)).count()
+        };
+        assert_eq!((read(0), read(100)), (0, 5000));
+        assert!((900..1100).contains(&read(20)), "{}", read(20));
+    }
 
     #[test]
     fn a_model_can_raise_a_sensitivity_but_not_lower_it() {

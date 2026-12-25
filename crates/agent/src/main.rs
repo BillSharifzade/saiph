@@ -7,6 +7,7 @@ use saiph_agent::{
     extension::Extension,
     identity,
     supervisor::Agent,
+    update,
     upstream::UpstreamOptions,
 };
 use std::path::PathBuf;
@@ -41,9 +42,18 @@ enum Command {
     },
     /// Print the browser extension's entry for `ExtensionInstallForcelist`
     Extension,
+    /// Print the key that updates must be signed with, for the installer
+    #[command(hide = true)]
+    ReleaseKey,
+    /// Install the update that the agent has fetched. Run by the system
+    #[command(hide = true)]
+    ApplyUpdate,
     /// Entry point for the Windows service manager
     #[cfg(windows)]
     Service,
+    /// Entry point for the service that installs updates
+    #[cfg(windows)]
+    UpdateService,
     /// Entry point for the service that tells the agent who owns a process
     #[cfg(windows)]
     OwnerService,
@@ -66,6 +76,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::Service => return windows_service_host::agent(cli.config),
         Command::OwnerService => return windows_service_host::owner(),
+        Command::UpdateService => return windows_service_host::update(cli.config),
         _ => {}
     }
     let config = Config::load(&cli.config)?;
@@ -73,6 +84,14 @@ fn main() -> Result<()> {
         let extension = Extension::load(&config.state_dir, config.listen)?;
         println!("{}", extension.policy_entry());
         return Ok(());
+    }
+    if matches!(cli.command, Command::ReleaseKey) {
+        let identity = identity::Identity::load(&config.state_dir)?;
+        println!("{}", hex::encode(identity.policy_public_key));
+        return Ok(());
+    }
+    if matches!(cli.command, Command::ApplyUpdate) {
+        return update::apply(&config);
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         // A background service should not compete for every core.
@@ -134,7 +153,9 @@ async fn stop_signal() {
 #[cfg(windows)]
 mod windows_service_host {
     use anyhow::Result;
-    use saiph_agent::{config::Config, owner, supervisor::Agent, upstream::UpstreamOptions};
+    use saiph_agent::{
+        config::Config, owner, supervisor::Agent, update, upstream::UpstreamOptions,
+    };
     use std::{ffi::OsString, path::PathBuf, sync::OnceLock, time::Duration};
     use tokio::sync::watch::Receiver;
     use windows_service::{
@@ -150,6 +171,7 @@ mod windows_service_host {
     enum Service {
         Agent(PathBuf),
         Owner,
+        Update(PathBuf),
     }
 
     impl Service {
@@ -157,6 +179,7 @@ mod windows_service_host {
             match self {
                 Self::Agent(_) => "SaiphAgent",
                 Self::Owner => "SaiphOwner",
+                Self::Update(_) => "SaiphUpdate",
             }
         }
 
@@ -171,6 +194,10 @@ mod windows_service_host {
                     agent.run(stop).await
                 }
                 Self::Owner => owner::serve(stop).await,
+                Self::Update(config) => {
+                    let config = Config::load(config)?;
+                    tokio::task::spawn_blocking(move || update::apply(&config)).await?
+                }
             }
         }
     }
@@ -185,6 +212,10 @@ mod windows_service_host {
 
     pub fn owner() -> Result<()> {
         dispatch(Service::Owner)
+    }
+
+    pub fn update(config: PathBuf) -> Result<()> {
+        dispatch(Service::Update(config))
     }
 
     fn dispatch(service: Service) -> Result<()> {

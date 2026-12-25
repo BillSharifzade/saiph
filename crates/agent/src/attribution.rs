@@ -36,8 +36,17 @@ pub fn client(user_agent: Option<&str>) -> (Channel, Option<String>) {
     (Channel::Web, browser.map(|(_, name)| name.to_owned()))
 }
 
-pub async fn os_user(peer: SocketAddr) -> String {
-    tokio::task::spawn_blocking(move || platform::os_user(peer))
+/// Both ends of a connection, as the program that opened it sees them. One end
+/// is not enough: another program may use the same port towards another
+/// address at the same time.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    pub client: SocketAddr,
+    pub server: SocketAddr,
+}
+
+pub async fn os_user(link: Link) -> String {
+    tokio::task::spawn_blocking(move || platform::os_user(link))
         .await
         .ok()
         .flatten()
@@ -46,35 +55,34 @@ pub async fn os_user(peer: SocketAddr) -> String {
 
 #[cfg(target_os = "linux")]
 mod platform {
+    use super::Link;
     use nix::unistd::{Uid, User};
     use std::{fs, net::SocketAddr};
 
     /// The kernel lists each local socket with its owner's uid.
-    pub fn os_user(peer: SocketAddr) -> Option<String> {
+    pub fn os_user(link: Link) -> Option<String> {
         let uid = ["/proc/net/tcp", "/proc/net/tcp6"]
             .iter()
             .filter_map(|table| fs::read_to_string(table).ok())
-            .find_map(|table| owner(&table, peer))?;
+            .find_map(|table| owner(&table, link))?;
         let user = User::from_uid(Uid::from_raw(uid)).ok().flatten();
         Some(user.map_or_else(|| format!("uid:{uid}"), |u| u.name))
     }
 
-    pub(super) fn owner(table: &str, local: SocketAddr) -> Option<u32> {
-        let wanted = local_forms(local);
+    pub(super) fn owner(table: &str, link: Link) -> Option<u32> {
+        let (client, server) = (forms(link.client), forms(link.server));
         table.lines().skip(1).find_map(|line| {
             let mut fields = line.split_whitespace();
-            let address = fields.nth(1)?;
-            let uid = fields.nth(5)?;
-            wanted
-                .iter()
-                .any(|w| w == address)
-                .then(|| uid.parse().ok())?
+            let (local, remote) = (fields.nth(1)?, fields.next()?);
+            let uid = fields.nth(4)?;
+            let both = client.iter().any(|w| w == local) && server.iter().any(|w| w == remote);
+            both.then(|| uid.parse().ok())?
         })
     }
 
     /// Addresses are printed as native-endian words, ports as plain hex. An
     /// IPv4 peer may belong to a dual-stack socket listed in the IPv6 table.
-    fn local_forms(addr: SocketAddr) -> Vec<String> {
+    fn forms(addr: SocketAddr) -> Vec<String> {
         let words = |bytes: &[u8]| -> String {
             bytes
                 .as_chunks()
@@ -96,8 +104,13 @@ mod platform {
 
 #[cfg(windows)]
 mod platform {
+    use super::Link;
     use crate::owner;
-    use std::{ffi::c_void, net::SocketAddr, ptr::null_mut};
+    use std::{
+        ffi::c_void,
+        net::{SocketAddr, SocketAddrV4},
+        ptr::null_mut,
+    };
     use windows_sys::Win32::{
         NetworkManagement::IpHelper::{
             GetExtendedTcpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID,
@@ -107,13 +120,13 @@ mod platform {
     };
 
     /// The proxy only listens on 127.0.0.1, so the IPv4 table is enough.
-    pub fn os_user(peer: SocketAddr) -> Option<String> {
-        let pid = process_of(peer)?;
+    pub fn os_user(link: Link) -> Option<String> {
+        let pid = process_of(link)?;
         owner::account_of(pid).or_else(|| owner::ask(pid))
     }
 
-    fn process_of(peer: SocketAddr) -> Option<u32> {
-        let SocketAddr::V4(peer) = peer else {
+    fn process_of(link: Link) -> Option<u32> {
+        let (SocketAddr::V4(client), SocketAddr::V4(server)) = (link.client, link.server) else {
             return None;
         };
         let mut size = 0u32;
@@ -143,10 +156,14 @@ mod platform {
                 (*head).dwNumEntries as usize,
             )
         };
+        let is = |address: u32, port: u32, end: SocketAddrV4| {
+            address == u32::from_ne_bytes(end.ip().octets())
+                && u16::from_be(port as u16) == end.port()
+        };
         rows.iter()
             .find(|r| {
-                r.dwLocalAddr == u32::from_ne_bytes(peer.ip().octets())
-                    && u16::from_be(r.dwLocalPort as u16) == peer.port()
+                is(r.dwLocalAddr, r.dwLocalPort, client)
+                    && is(r.dwRemoteAddr, r.dwRemotePort, server)
             })
             .map(|r| r.dwOwningPid)
     }
@@ -154,7 +171,7 @@ mod platform {
 
 #[cfg(not(any(target_os = "linux", windows)))]
 mod platform {
-    pub fn os_user(_: std::net::SocketAddr) -> Option<String> {
+    pub fn os_user(_: super::Link) -> Option<String> {
         None
     }
 }
@@ -187,10 +204,27 @@ mod tests {
     async fn a_connection_is_traced_to_its_owner() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        let (_, peer) = listener.accept().unwrap();
+        let (_, client) = listener.accept().unwrap();
+        let server = listener.local_addr().unwrap();
         let me = nix::unistd::User::from_uid(nix::unistd::getuid())
             .unwrap()
             .unwrap();
-        assert_eq!(os_user(peer).await, me.name);
+        assert_eq!(os_user(Link { client, server }).await, me.name);
+    }
+
+    /// Closed connections are listed as root's, and a port can be in use
+    /// towards several addresses.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reused_port_does_not_name_the_wrong_person() {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+            0: 0100007F:A000 0100007F:1538 06 00000000:00000000 03:00000F2A 00000000     0        0 0 3\n\
+            1: 0100007F:A000 0100007F:22AD 01 00000000:00000000 00:00000000 00000000  1000        0 4 1\n";
+        let link = |port| Link {
+            client: ([127, 0, 0, 1], 0xA000).into(),
+            server: ([127, 0, 0, 1], port).into(),
+        };
+        assert_eq!(platform::owner(table, link(0x22AD)), Some(1000));
+        assert_eq!(platform::owner(table, link(0x9999)), None);
     }
 }

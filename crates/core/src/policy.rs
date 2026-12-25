@@ -2,7 +2,7 @@
 
 use crate::{
     catalog::Catalog,
-    crypto::{Signer, verify},
+    crypto::{Signer, sha256_hex, verify},
 };
 use anyhow::{Context, Result, bail};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -23,6 +23,34 @@ pub enum ParseAt {
 pub enum WhenFull {
     DropOldest,
     StopCapturing,
+}
+
+/// Changes start with a few devices. Each group includes the ones before it.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Group {
+    Pilot,
+    Early,
+    #[default]
+    Everyone,
+}
+
+impl Group {
+    pub const ALL: [Self; 3] = [Self::Pilot, Self::Early, Self::Everyone];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pilot => "pilot",
+            Self::Early => "early",
+            Self::Everyone => "everyone",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|g| g.as_str() == s)
+    }
 }
 
 /// Evidence that employees were told, required before capture can start.
@@ -47,6 +75,9 @@ pub struct Settings {
     pub buffer_max_bytes: u64,
     pub when_full: WhenFull,
     pub heartbeat_secs: u64,
+    /// Stop a message with a password or key in it before it is sent.
+    #[serde(default)]
+    pub block_secrets: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +91,7 @@ impl Default for Settings {
             buffer_max_bytes: 256 * 1024 * 1024,
             when_full: WhenFull::DropOldest,
             heartbeat_secs: 60,
+            block_secrets: false,
         }
     }
 }
@@ -97,6 +129,9 @@ impl Settings {
 pub struct Policy {
     pub version: u64,
     pub issued_at: DateTime<Utc>,
+    /// Which devices this copy is for: the same version may differ by group.
+    #[serde(default)]
+    pub group: Group,
     pub settings: Settings,
     pub catalog: Catalog,
 }
@@ -128,6 +163,70 @@ impl SignedPolicy {
         policy.settings.validate()?;
         policy.catalog.validate()?;
         Ok(policy)
+    }
+}
+
+/// An agent program that devices may install by themselves: an archive with
+/// the installer, vouched for by the key that also signs policies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Release {
+    /// Names exactly these files. Two builds of one version differ in it.
+    pub id: String,
+    pub version: String,
+    /// `linux` or `windows`.
+    pub platform: String,
+    /// Of the archive.
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedRelease {
+    pub release: Release,
+    pub signature: String,
+}
+
+impl Release {
+    /// Starts with a purpose, so that no other signature can stand in for it.
+    fn message(&self) -> Vec<u8> {
+        let fields = (
+            "saiph agent release",
+            &self.id,
+            &self.version,
+            &self.platform,
+            &self.sha256,
+            self.size,
+        );
+        serde_json::to_vec(&fields).expect("strings serialise")
+    }
+
+    pub fn sign(self, signer: &Signer) -> SignedRelease {
+        SignedRelease {
+            signature: STANDARD.encode(signer.sign(&self.message())),
+            release: self,
+        }
+    }
+
+    /// For comparing versions: `1.10.0` comes after `1.9.2`.
+    pub fn order(version: &str) -> [u64; 3] {
+        let mut parts = version
+            .split(['.', '-', '+'])
+            .map(|p| p.parse().unwrap_or_default());
+        std::array::from_fn(|_| parts.next().unwrap_or_default())
+    }
+}
+
+impl SignedRelease {
+    /// Checks the signature, and that `archive` is what was signed.
+    pub fn open(&self, public_key: &[u8], archive: &[u8]) -> Result<&Release> {
+        let signature = STANDARD.decode(&self.signature).context("signature")?;
+        if !verify(public_key, &self.release.message(), &signature) {
+            bail!("the signature of the update is not valid");
+        }
+        if self.release.size != archive.len() as u64 || self.release.sha256 != sha256_hex(archive) {
+            bail!("the update is damaged");
+        }
+        Ok(&self.release)
     }
 }
 
@@ -167,11 +266,55 @@ mod tests {
         let policy = Policy {
             version: 3,
             issued_at: Utc::now(),
+            group: Group::Everyone,
             settings: Settings::default(),
             catalog: Catalog::builtin(),
         };
         let signed = SignedPolicy::sign(&policy, &ours);
         assert_eq!(signed.open(&ours.public_key()).unwrap(), policy);
         assert!(signed.open(&other.public_key()).is_err());
+    }
+
+    #[test]
+    fn a_policy_from_before_groups_and_blocking_still_opens() {
+        let mut old = serde_json::to_value(Policy {
+            version: 1,
+            issued_at: Utc::now(),
+            group: Group::Pilot,
+            settings: Settings::default(),
+            catalog: Catalog::builtin(),
+        })
+        .unwrap();
+        old.as_object_mut().unwrap().remove("group");
+        old["settings"]
+            .as_object_mut()
+            .unwrap()
+            .remove("block_secrets");
+        let read: Policy = serde_json::from_value(old).unwrap();
+        assert_eq!(read.group, Group::Everyone);
+        assert!(!read.settings.block_secrets);
+    }
+
+    #[test]
+    fn an_update_is_taken_only_as_signed() {
+        let signer = Signer::from_pkcs8(&Signer::generate_pkcs8()).unwrap();
+        let release = |version: &str| Release {
+            id: "0a1b".into(),
+            version: version.into(),
+            platform: "linux".into(),
+            sha256: sha256_hex(b"archive"),
+            size: 7,
+        };
+        let key = signer.public_key();
+        let signed = release("1.2.0").sign(&signer);
+        assert_eq!(signed.open(&key, b"archive").unwrap(), &release("1.2.0"));
+        assert!(signed.open(&key, b"another").is_err());
+        let forged = SignedRelease {
+            release: release("9.0.0"),
+            ..signed
+        };
+        assert!(forged.open(&key, b"archive").is_err());
+        assert!(Release::order("1.10.0") > Release::order("1.9.2"));
+        assert!(Group::Pilot < Group::Everyone);
     }
 }

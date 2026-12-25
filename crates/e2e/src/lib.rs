@@ -267,6 +267,7 @@ impl World {
             listen: proxy,
             transparent_listen: None,
             status_file: dir.0.join("status.json"),
+            install_dir: dir.0.join("install"),
         };
         let device_id = identity::enroll(&agent_config, "token").await?;
         let options = UpstreamOptions {

@@ -8,6 +8,7 @@ use crate::{
 use anyhow::{Context, Result};
 use axum::{
     Extension, Json, Router,
+    body::Body,
     extract::{DefaultBodyLimit, FromRequestParts, Path, State},
     http::{StatusCode, header, request::Parts},
     response::{IntoResponse, Response},
@@ -27,7 +28,7 @@ use rustls::{
 use saiph_core::{
     crypto::{random, sha256_hex},
     model::{AgentHealth, CertResponse, CsrRequest, EnrollRequest, EnrollResponse, Envelope},
-    policy::SignedPolicy,
+    policy::{Group, SignedPolicy, SignedRelease},
 };
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -58,7 +59,7 @@ impl<E: Into<anyhow::Error>> From<E> for Failure {
 }
 
 /// The authenticated device behind a request.
-struct Device(String);
+struct Device(String, Group);
 
 impl FromRequestParts<Arc<App>> for Device {
     type Rejection = Failure;
@@ -74,19 +75,20 @@ impl FromRequestParts<Arc<App>> for Device {
                 "a client certificate is required".into(),
             ));
         };
-        let id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM devices
+        let found: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, stage FROM devices
              WHERE (cert_fingerprint = $1 OR previous_fingerprint = $1) AND status = 'active'",
         )
         .bind(fingerprint)
         .fetch_optional(&app.db)
         .await?;
-        id.map(Self).ok_or_else(|| {
-            Failure(
+        let Some((id, stage)) = found else {
+            return Err(Failure(
                 StatusCode::FORBIDDEN,
                 "this device is not enrolled or was revoked".into(),
-            )
-        })
+            ));
+        };
+        Ok(Self(id, Group::parse(&stage).unwrap_or_default()))
     }
 }
 
@@ -97,6 +99,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/renew", post(renew))
         .route("/v1/heartbeat", post(heartbeat))
         .route("/v1/interception-ca", post(interception_ca))
+        .route("/v1/agent/{release}", get(update))
         .route(
             "/v1/events",
             post(events).layer(DefaultBodyLimit::max(MAX_BATCH)),
@@ -186,28 +189,29 @@ async fn enroll(
         .map_err(|e| Failure(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let mut tx = app.db.begin().await?;
-    let label: Option<String> = sqlx::query_scalar(
+    let token: Option<(String, String)> = sqlx::query_as(
         "UPDATE enroll_tokens SET uses = uses + 1
-         WHERE token_hash = $1 AND uses < max_uses AND expires_at > now() RETURNING label",
+         WHERE token_hash = $1 AND uses < max_uses AND expires_at > now() RETURNING label, stage",
     )
     .bind(sha256_hex(ask.token.trim().as_bytes()))
     .fetch_optional(&mut *tx)
     .await?;
-    let Some(label) = label else {
+    let Some((label, stage)) = token else {
         return Err(Failure(
             StatusCode::FORBIDDEN,
             "the enrollment token is not valid".into(),
         ));
     };
     sqlx::query(
-        "INSERT INTO devices (id, hostname, os, cert_fingerprint, agent_version)
-         VALUES ($1, $2, $3, $4, $5)",
+        "INSERT INTO devices (id, hostname, os, cert_fingerprint, agent_version, stage)
+         VALUES ($1, $2, $3, $4, $5, $6)",
     )
     .bind(&device_id)
     .bind(clip(&ask.hostname))
     .bind(clip(&ask.os))
     .bind(fingerprint)
     .bind(clip(&ask.agent_version))
+    .bind(stage)
     .execute(&mut *tx)
     .await?;
     audit::record(
@@ -238,7 +242,7 @@ fn clip(s: &str) -> String {
 
 async fn renew(
     State(app): State<Arc<App>>,
-    Device(id): Device,
+    Device(id, _): Device,
     Json(ask): Json<CsrRequest>,
 ) -> Result<Json<CertResponse>, Failure> {
     let (cert_pem, fingerprint) = app
@@ -258,20 +262,20 @@ async fn renew(
 
 async fn interception_ca(
     State(app): State<Arc<App>>,
-    Device(id): Device,
+    Device(id, group): Device,
     Json(ask): Json<CsrRequest>,
 ) -> Result<Json<CertResponse>, Failure> {
     let current = app.governance.current();
-    if !current.policy.settings.capture_enabled {
+    let copy = current.copy(group);
+    if !copy.policy.settings.capture_enabled {
         return Err(Failure(
             StatusCode::CONFLICT,
             "capture is not enabled".into(),
         ));
     }
-    let hosts = current.catalog.host_patterns().map(str::to_owned);
     let cert_pem = app
         .keys
-        .sign_interception(&ask.csr_pem, &id, hosts)
+        .sign_interception(&ask.csr_pem, &id, copy.hosts.iter().cloned())
         .map_err(|e| Failure(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(CertResponse { cert_pem }))
 }
@@ -279,35 +283,84 @@ async fn interception_ca(
 #[derive(serde::Serialize)]
 struct HeartbeatAnswer {
     policy: Option<SignedPolicy>,
+    update: Option<SignedRelease>,
 }
 
 async fn heartbeat(
     State(app): State<Arc<App>>,
-    Device(id): Device,
+    Device(id, group): Device,
     Json(health): Json<AgentHealth>,
 ) -> Result<Json<HeartbeatAnswer>, Failure> {
-    sqlx::query(
-        "UPDATE devices SET last_seen_at = now(), agent_version = $2, policy_version = $3,
-                os = $4, hostname = $5, health = $6 WHERE id = $1",
+    let stopped = health.stopped.as_ref().map(serde_json::to_value);
+    let stopped = stopped.transpose()?;
+    let mut tx = app.db.begin().await?;
+    // An agent repeats the news until it is started again.
+    let (known, reached): (Option<Value>, Option<String>) = sqlx::query_as(
+        "UPDATE devices d SET last_seen_at = now(), agent_version = $2, policy_version = $3,
+                os = $4, hostname = $5, health = $6, last_stop = coalesce($7, d.last_stop)
+         FROM (SELECT id, last_stop FROM devices WHERE id = $1 FOR UPDATE) old
+         WHERE d.id = old.id
+         RETURNING old.last_stop, (SELECT stage FROM rollouts WHERE release = $8)",
     )
-    .bind(id)
+    .bind(&id)
     .bind(clip(&health.agent_version))
     .bind(health.policy_version as i64)
     .bind(clip(&health.os))
     .bind(clip(&health.hostname))
     .bind(serde_json::to_value(&health)?)
-    .execute(&app.db)
+    .bind(&stopped)
+    .bind(&app.releases.id)
+    .fetch_one(&mut *tx)
     .await?;
+    if stopped.is_some() && stopped != known {
+        audit::record(
+            &mut tx,
+            &app.keys,
+            audit::Action {
+                actor: "system",
+                action: "device.stopped",
+                target: &id,
+                reason: None,
+                detail: json!({ "hostname": clip(&health.hostname), "stopped": stopped }),
+            },
+        )
+        .await?;
+    }
+    tx.commit().await?;
     let current = app.governance.current();
-    let newer = current.policy.version > health.policy_version;
+    let copy = current.copy(group);
+    let newer = copy.policy.version > health.policy_version
+        || health.policy_group.is_some_and(|g| g != group);
+    let reached = reached.as_deref().and_then(Group::parse);
+    let update = app
+        .releases
+        .lacking(&health)
+        .filter(|_| reached.is_some_and(|r| group <= r));
     Ok(Json(HeartbeatAnswer {
-        policy: newer.then(|| current.signed.clone()),
+        policy: newer.then(|| copy.signed.clone()),
+        update: update.map(|o| o.signed.clone()),
     }))
+}
+
+async fn update(
+    State(app): State<Arc<App>>,
+    Device(..): Device,
+    Path(release): Path<String>,
+) -> Result<Response, Failure> {
+    let refuse = |status, text: &str| Err(Failure(status, text.into()));
+    match app.releases.download(&release) {
+        None => refuse(StatusCode::NOT_FOUND, "there is no such release"),
+        Some(None) => refuse(StatusCode::SERVICE_UNAVAILABLE, "busy, try again later"),
+        Some(Some(pieces)) => {
+            let kind = [(header::CONTENT_TYPE, "application/octet-stream")];
+            Ok((kind, Body::from_stream(pieces)).into_response())
+        }
+    }
 }
 
 async fn events(
     State(app): State<Arc<App>>,
-    Device(device): Device,
+    Device(device, _): Device,
     Json(batch): Json<Vec<Envelope>>,
 ) -> Result<Json<Value>, Failure> {
     let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM ingest_queue")

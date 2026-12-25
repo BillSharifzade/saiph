@@ -35,3 +35,4 @@ console_listen = "0.0.0.0:8080"
 # [classifier]
 # url = "http://ollama:11434/v1"
 # model = "qwen3:8b"
+# share = 100                 # percent of the texts that it reads

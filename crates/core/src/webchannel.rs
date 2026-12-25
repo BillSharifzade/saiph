@@ -3,7 +3,7 @@
 //! request, and both are JSON, or protobuf in base64. Which fields mean what
 //! is in the catalog, see [`ChannelSpec`](crate::catalog::ChannelSpec).
 
-use crate::parse::path::select;
+use crate::{catalog::ChannelSpec, parse::path::select};
 use base64::{
     Engine,
     alphabet::STANDARD,
@@ -31,6 +31,19 @@ pub fn sent(form: &[u8], names: &Names) -> Vec<Map<String, Value>> {
             }
         })
         .collect()
+}
+
+/// A question and its whole answer, from a complete request and response.
+pub fn exchange(form: &str, answer: &str, spec: &ChannelSpec) -> Option<(String, String)> {
+    let question = sent(form.as_bytes(), &spec.sent).pop()?;
+    let mut whole = Map::new();
+    for message in Reader::default().feed(answer.as_bytes(), &spec.received, answer.len()) {
+        whole.extend(message);
+    }
+    Some((
+        Value::Object(question).to_string(),
+        Value::Object(whole).to_string(),
+    ))
 }
 
 /// Puts the pieces of the long answer back together.

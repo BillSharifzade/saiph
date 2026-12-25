@@ -369,7 +369,7 @@ pub async fn summary(
         "SELECT count(DISTINCT pseud) FILTER (WHERE at >= $1) AS people, count(*) FILTER (WHERE at >= $1) AS interactions,
                 count(*) FILTER (WHERE at >= $1 AND sensitivity >= 2) AS sensitive,
                 count(*) FILTER (WHERE at < $1) AS before
-         FROM (SELECT *, (occurred_at AT TIME ZONE 'UTC')::date AS at FROM interactions) i
+         FROM (SELECT *, (occurred_at AT TIME ZONE 'UTC')::date AS at FROM interactions WHERE NOT blocked) i
          WHERE at >= $1 - ($2 - $1) AND at < $2",
     )
     .bind(from)
@@ -383,11 +383,11 @@ pub async fn summary(
         let sql = match column {
             "service" => {
                 "SELECT service, count(*) FROM interactions WHERE (occurred_at AT TIME ZONE 'UTC')::date >= $1
-                 AND (occurred_at AT TIME ZONE 'UTC')::date < $2 GROUP BY 1 ORDER BY 2 DESC LIMIT 5"
+                 AND (occurred_at AT TIME ZONE 'UTC')::date < $2 AND NOT blocked GROUP BY 1 ORDER BY 2 DESC LIMIT 5"
             }
             _ => {
                 "SELECT topic, count(*) FROM interactions WHERE (occurred_at AT TIME ZONE 'UTC')::date >= $1
-                 AND (occurred_at AT TIME ZONE 'UTC')::date < $2 AND topic IS NOT NULL AND topic <> 'other'
+                 AND (occurred_at AT TIME ZONE 'UTC')::date < $2 AND NOT blocked AND topic IS NOT NULL AND topic <> 'other'
                  GROUP BY 1 ORDER BY 2 DESC LIMIT 5"
             }
         };

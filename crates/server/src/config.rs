@@ -93,6 +93,13 @@ pub struct Model {
     pub model: String,
     #[serde(default)]
     pub api_key: Option<String>,
+    /// Percent of texts the model reads. The keyword rules read all of them.
+    #[serde(default = "everything")]
+    pub share: u8,
+}
+
+fn everything() -> u8 {
+    100
 }
 
 /// Replaces `${NAME}` with an environment variable, which keeps passwords
@@ -144,6 +151,9 @@ impl Config {
             .with_context(|| format!("reading {}", path.display()))?;
         let config: Self =
             toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+        if let Some(model) = &config.classifier {
+            ensure!(model.share <= 100, "`share` is a percentage, 0 to 100");
+        }
         if let Some(url) = &config.public_url {
             Url::parse(url).context("`public_url` is not a valid address")?;
         }

@@ -17,6 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
+const LONG_TIMEOUT: Duration = Duration::from_secs(900);
 const MAX_RESPONSE: usize = 8 * 1024 * 1024;
 
 pub struct Gateway {
@@ -81,23 +82,38 @@ impl Gateway {
         let request = Request::post(format!("{}{path}", self.base))
             .header(CONTENT_TYPE, "application/json")
             .body(Full::from(serde_json::to_vec(body)?))?;
+        let answer = self.send(request, MAX_RESPONSE, TIMEOUT).await?;
+        serde_json::from_slice(&answer).context("decoding the gateway's answer")
+    }
+
+    pub async fn get(&self, path: &str, limit: usize) -> Result<Bytes> {
+        let request = Request::get(format!("{}{path}", self.base)).body(Full::default())?;
+        self.send(request, limit, LONG_TIMEOUT).await
+    }
+
+    async fn send(
+        &self,
+        request: Request<Full<Bytes>>,
+        limit: usize,
+        within: Duration,
+    ) -> Result<Bytes> {
         let exchange = async {
             let response = self.client.request(request).await?;
             let status = response.status();
-            let body = Limited::new(response.into_body(), MAX_RESPONSE)
+            let body = Limited::new(response.into_body(), limit)
                 .collect()
                 .await
                 .map_err(|e| anyhow::anyhow!("reading the gateway's answer: {e}"))?
                 .to_bytes();
             anyhow::Ok((status, body))
         };
-        let (status, body) = tokio::time::timeout(TIMEOUT, exchange)
+        let (status, body) = tokio::time::timeout(within, exchange)
             .await
             .context("the gateway did not answer in time")??;
         if !status.is_success() {
             let message = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
             return Err(Refused { status, message }.into());
         }
-        serde_json::from_slice(&body).context("decoding the gateway's answer")
+        Ok(body)
     }
 }

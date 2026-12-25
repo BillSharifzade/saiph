@@ -255,7 +255,7 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
         "SELECT EXISTS (SELECT FROM interactions
          WHERE pseud = $1 AND service = $2 AND content_hash = $3
            AND conversation_id IS NOT DISTINCT FROM $4
-           AND (http_status NOT BETWEEN 200 AND 299 OR truncated)
+           AND (http_status NOT BETWEEN 200 AND 299 OR truncated) AND NOT blocked
            AND occurred_at BETWEEN $5 - interval '10 minutes' AND $5)",
     )
     .bind(&pseud)
@@ -265,7 +265,7 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
     .bind(event.captured_at)
     .fetch_one(&mut *tx)
     .await?;
-    if repeated && !(200..300).contains(&event.status) {
+    if repeated && !event.blocked && !(200..300).contains(&event.status) {
         done(&mut tx, id).await?;
         return Ok(tx.commit().await?);
     }
@@ -291,9 +291,9 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
              channel, app, kind, parse, conversation_id, http_status, duration_ms, tokens_in,
              tokens_out, prompt_chars, context_chars, response_chars, topic, intent, language,
              sensitivity, data_categories, findings, files, redaction, edge_missed, content_ref,
-             content_hash, truncated)
+             content_hash, truncated, blocked)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18,
-             $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31)
+             $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, $32)
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(id)
@@ -331,10 +331,12 @@ async fn process(app: &App, id: Uuid, device: &str, sealed: &[u8]) -> Result<()>
     .bind(&content_ref)
     .bind(&content_hash)
     .bind(event.truncated || parsed.truncated)
+    .bind(event.blocked)
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    if inserted == 1 && classified && class.sensitivity >= Severity::High {
+    // What was stopped did no harm, so nobody has to follow it up.
+    if inserted == 1 && !event.blocked && classified && class.sensitivity >= Severity::High {
         raise_alert(
             app,
             &mut tx,

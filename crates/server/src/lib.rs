@@ -13,6 +13,7 @@ pub mod governance;
 pub mod keys;
 pub mod notify;
 pub mod pipeline;
+pub mod releases;
 pub mod retention;
 pub mod sso;
 pub mod terms;
@@ -33,6 +34,7 @@ pub struct App {
     pub content: content::ContentStore,
     pub classifier: Box<dyn pipeline::Classifier>,
     pub attempts: auth::Attempts,
+    pub releases: releases::Releases,
     pub config: Config,
     /// For the few services this server calls: webhooks, sign-in, a model.
     pub http: reqwest::Client,
@@ -85,7 +87,12 @@ impl App {
             )),
             None => Box::new(pipeline::KeywordClassifier),
         };
+        let (agent_dir, signing) = (config.agent_dir.clone(), keys.clone());
+        let releases = tokio::task::spawn_blocking(move || {
+            releases::Releases::load(&agent_dir, &signing.policy)
+        });
         Ok(Arc::new(Self {
+            releases: releases.await?,
             governance: Governance::open(&db, keys.clone()).await?,
             content: content::ContentStore::open(&config.content_store, keys.clone())?,
             classifier,

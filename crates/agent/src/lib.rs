@@ -1,6 +1,8 @@
 //! The endpoint agent. See `docs/ARCHITECTURE.md` for how the parts fit.
 
+pub mod alive;
 pub mod attribution;
+pub mod block;
 pub mod buffer;
 pub mod capture;
 pub mod channel;
@@ -17,6 +19,7 @@ pub mod proxy;
 pub mod state;
 pub mod supervisor;
 mod tls;
+pub mod update;
 pub mod upload;
 pub mod upstream;
 mod ws;

@@ -44,7 +44,7 @@ pub fn service_name(app: &App, id: &str) -> String {
 }
 
 /// Writes the log entry for one view. If that fails, nothing is shown.
-async fn log_view(
+pub async fn log_view(
     app: &App,
     s: &Session,
     action: &str,
@@ -231,6 +231,7 @@ struct Thread {
     service: String,
     team: Option<String>,
     turns: i64,
+    stopped: i64,
     last_at: DateTime<Utc>,
     sensitivity: i16,
     topic: Option<String>,
@@ -265,7 +266,7 @@ async fn threads(
                 AND ($7::uuid[] IS NULL OR bool_or(i.id = ANY($7)))
                 AND ($8::timestamptz IS NULL OR max(i.occurred_at) < $8)
              ORDER BY last_at DESC LIMIT $9)
-         SELECT k.pseud, k.service, max(t.name) AS team, count(*) AS turns, k.last_at,
+         SELECT k.pseud, k.service, max(t.name) AS team, count(*) AS turns, count(*) FILTER (WHERE i.blocked) AS stopped, k.last_at,
                 max(i.sensitivity) AS sensitivity,
                 mode() WITHIN GROUP (ORDER BY i.topic) AS topic,
                 (SELECT coalesce(array_agg(DISTINCT c), '{}') FROM unnest(string_to_array(
@@ -428,6 +429,7 @@ async fn rows(
                                     _ => { @match t.topic.as_deref() { Some("other") => "Conversation", Some(topic) => (ui::topic(topic)), None if t.files > 0 => "File upload", None => "No text recorded" } }
                                 }
                             }
+                            @if t.stopped > 0 { " " span class="tag" { @if t.stopped == t.turns { "Stopped" } @else { (t.stopped) " stopped" } } }
                             div class="muted" {
                                 @let topic = t.topic.as_deref().filter(|x| words.is_some() && *x != "other");
                                 @if let Some(topic) = topic { (ui::topic(topic)) }
@@ -577,6 +579,7 @@ struct Turn {
     files: Json<Vec<FileMeta>>,
     content_ref: Option<String>,
     truncated: bool,
+    blocked: bool,
 }
 
 impl Turn {
@@ -598,6 +601,7 @@ impl Turn {
 /// Why a turn has no text, in words.
 fn no_text(t: &Turn, raw_days: i32) -> String {
     match (t.kind.as_str(), t.parse.as_str()) {
+        ("metadata", _) if t.blocked => "Nothing was sent: the service is blocked.".into(),
         ("metadata", _) => "A personal account: use is counted, text is not recorded.".into(),
         ("upload", _) => "A file upload. Files are described, not copied.".into(),
         (_, "failed") => "The service sent this in a form that could not be read.".into(),
@@ -650,7 +654,7 @@ pub async fn thread(app: &App, s: &Session, id: Uuid, here: &str) -> Page {
             .ok_or(Fail::NotFound)?;
     let mut turns: Vec<Turn> = sqlx::query_as(
         "SELECT id, occurred_at, kind, parse, model, channel, app, http_status, tokens_in, tokens_out,
-                prompt_chars, context_chars, response_chars, sensitivity, findings, files, content_ref, truncated
+                prompt_chars, context_chars, response_chars, sensitivity, findings, files, content_ref, truncated, blocked
          FROM interactions WHERE id = $1 OR (conversation_id = $2 AND pseud = $3 AND service = $4)
          ORDER BY occurred_at DESC LIMIT 200",
     )
@@ -690,7 +694,9 @@ pub async fn thread(app: &App, s: &Session, id: Uuid, here: &str) -> Page {
                         (ui::clock(t.occurred_at))
                         span class="muted" { (t.circumstances()) }
                         @if t.sensitivity > 0 { " " (ui::severity(t.sensitivity)) }
+                        @if t.blocked { " " span class="tag" { "Stopped" } }
                     }
+                    @if t.blocked && t.kind != "metadata" { p { "The agent stopped this before it was sent, because of the password or key in it." } }
                     @for (label, own) in [("Removed: ", false), ("Mentions: ", true)] {
                         @let found = ui::found(&t.findings, own);
                         @if !found.is_empty() { p class="muted" { (label) (found) "." } }
@@ -702,7 +708,8 @@ pub async fn thread(app: &App, s: &Session, id: Uuid, here: &str) -> Page {
                         }
                         (file_list(&t.files))
                         @if !c.response.is_empty() { (message(&service, &c.response, "service")) }
-                        @if !(200..300).contains(&t.http_status) { p class="muted" { (service) " refused this request (" (t.http_status) ")." } }
+                        @if t.blocked {}
+                        @else if !(200..300).contains(&t.http_status) { p class="muted" { (service) " refused this request (" (t.http_status) ")." } }
                         @else if t.truncated { p class="muted" { "The answer was cut off." } }
                     } @else {
                         (file_list(&t.files))

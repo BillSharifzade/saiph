@@ -1,5 +1,6 @@
-//! Usage as totals: the company, one team, or one person. Roles that may not
-//! see individuals get no group smaller than the policy's minimum.
+//! Usage as totals: the company, one team, or one person. What the agent
+//! stopped does not count as use. Roles that may not see individuals get no
+//! group smaller than the policy's minimum.
 
 use super::{Fail, Page, ui};
 use crate::{
@@ -91,7 +92,7 @@ impl Usage {
         let groups = sqlx::query_as(
             "WITH u AS MATERIALIZED (
                  SELECT pseud, topic, intent, service, model, channel, language, count(*) AS n
-                 FROM interactions WHERE occurred_at >= now() - make_interval(days => $1)
+                 FROM interactions WHERE NOT blocked AND occurred_at >= now() - make_interval(days => $1)
                  AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
                  GROUP BY 1, 2, 3, 4, 5, 6, 7)
              SELECT v.by, v.name, sum(n)::bigint AS interactions, count(DISTINCT pseud) AS people
@@ -107,7 +108,7 @@ impl Usage {
             "SELECT d::date, coalesce(n, 0) FROM generate_series(
                     (now() AT TIME ZONE 'UTC')::date - ($1 - 1), (now() AT TIME ZONE 'UTC')::date, '1 day') d
              LEFT JOIN (SELECT (occurred_at AT TIME ZONE 'UTC')::date AS day, count(*) AS n
-                        FROM interactions WHERE occurred_at >= now() - make_interval(days => $1)
+                        FROM interactions WHERE NOT blocked AND occurred_at >= now() - make_interval(days => $1)
                         AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
                         GROUP BY 1) i ON i.day = d::date ORDER BY 1",
         )
@@ -171,7 +172,7 @@ async fn totals(app: &App, scope: Scope<'_>) -> Result<Totals, Fail> {
                       occurred_at >= now() - make_interval(days => $1) AS recent, count(*) AS n,
                       count(*) FILTER (WHERE sensitivity >= 2) AS sensitive,
                       sum(jsonb_array_length(files)) AS files
-               FROM interactions WHERE occurred_at >= now() - make_interval(days => 2 * $1)
+               FROM interactions WHERE NOT blocked AND occurred_at >= now() - make_interval(days => 2 * $1)
                AND ($2::int IS NULL OR team_id = $2) AND ($3::text IS NULL OR pseud = $3)
                GROUP BY 1, 2, 3) i",
     )
@@ -380,7 +381,7 @@ pub async fn teams(
         "SELECT t.id, t.name,
                 (SELECT count(*) FROM people p WHERE p.team_id = t.id),
                 count(DISTINCT i.pseud), count(i.id)
-         FROM teams t LEFT JOIN interactions i ON i.team_id = t.id
+         FROM teams t LEFT JOIN interactions i ON i.team_id = t.id AND NOT i.blocked
               AND i.occurred_at >= now() - interval '30 days'
          GROUP BY t.id ORDER BY t.name",
     )
@@ -453,7 +454,7 @@ pub async fn team(
     let struggles: Vec<Struggle> = sqlx::query_as(
         "SELECT topic, count(*) AS threads, avg(turns)::float8 AS turns, count(*) FILTER (WHERE turns >= 6) AS long
          FROM (SELECT mode() WITHIN GROUP (ORDER BY topic) AS topic, count(*) AS turns, min(pseud) AS pseud
-               FROM interactions WHERE team_id = $1 AND kind = 'chat' AND conversation_id IS NOT NULL
+               FROM interactions WHERE team_id = $1 AND kind = 'chat' AND NOT blocked AND conversation_id IS NOT NULL
                AND occurred_at >= now() - make_interval(days => $2) GROUP BY conversation_id) c
          WHERE topic IS NOT NULL AND topic <> 'other'
          GROUP BY topic HAVING count(DISTINCT pseud) >= $3

@@ -4,6 +4,8 @@ mod account;
 mod activity;
 mod admin;
 mod alerts;
+mod checks;
+mod devices;
 mod oversight;
 mod overview;
 mod reports;
@@ -152,10 +154,17 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/reports/usage.csv", get(reports::usage_csv))
         .route("/services", get(services::list).post(services::add))
         .route("/services/update", post(services::update))
-        .route("/services/{id}", post(services::change))
-        .route("/devices", get(admin::devices).post(admin::add_devices))
-        .route("/devices/package", post(admin::package))
-        .route("/devices/{id}/revoke", post(admin::revoke))
+        .route(
+            "/services/{id}",
+            get(services::service).post(services::change),
+        )
+        .route("/services/{id}/mapping", post(services::map))
+        .route("/redaction", get(checks::page).post(checks::judge))
+        .route("/devices", get(devices::devices).post(devices::add_devices))
+        .route("/devices/package", post(devices::package))
+        .route("/devices/group", post(devices::move_devices))
+        .route("/devices/rollout", post(devices::let_through))
+        .route("/devices/{id}/revoke", post(devices::revoke))
         .route("/people", get(admin::people))
         .route(
             "/people/import",

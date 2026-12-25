@@ -54,7 +54,7 @@ async fn roll_up(db: &PgPool) -> Result<()> {
          SELECT (occurred_at AT TIME ZONE 'UTC')::date, coalesce(team_id, 0), service, channel,
                 coalesce(topic, 'none'), count(*)
          FROM interactions
-         WHERE occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '14 days'
+         WHERE NOT blocked AND occurred_at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' - interval '14 days'
          GROUP BY 1, 2, 3, 4, 5
          ON CONFLICT (day, team_id, service, channel, topic)
          DO UPDATE SET interactions = excluded.interactions",

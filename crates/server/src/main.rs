@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::{Parser, Subcommand};
+use saiph_core::policy::Group;
 use saiph_server::{App, audit, auth, bundle::Platform, config::Config, keys, serve};
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -36,6 +37,9 @@ enum Command {
         devices: i32,
         #[arg(long, default_value_t = 7)]
         days: i32,
+        /// pilot, early or everyone: who gets changes first
+        #[arg(long, default_value = "everyone")]
+        group: String,
     },
     /// Ask the running server whether it works, for container health checks
     Healthcheck,
@@ -101,10 +105,13 @@ async fn main() -> Result<()> {
             purpose,
             devices,
             days,
+            group,
         } => {
             let app = App::open(&config).await?;
+            let group = Group::parse(&group).context("the group is pilot, early or everyone")?;
             let token =
-                auth::create_enroll_token(&app, "command line", &purpose, devices, days).await?;
+                auth::create_enroll_token(&app, "command line", &purpose, devices, days, group)
+                    .await?;
             println!("{token}");
             for platform in Platform::ALL.into_iter().filter(|p| p.available(&app)) {
                 println!(

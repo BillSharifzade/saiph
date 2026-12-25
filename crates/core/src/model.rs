@@ -1,5 +1,6 @@
 //! What travels from agent to backend, and what the backend stores.
 
+use crate::policy::Group;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -125,6 +126,9 @@ pub struct Envelope {
     pub truncated: bool,
     pub policy_version: u64,
     pub agent_version: String,
+    /// Stopped by the agent, so the service never received it.
+    #[serde(default)]
+    pub blocked: bool,
     pub payload: Payload,
 }
 
@@ -140,6 +144,35 @@ pub struct AgentHealth {
     pub dropped_total: u64,
     /// Hosts whose clients rejected interception and are now passed through.
     pub pinned_hosts: Vec<String>,
+    /// The copy of the policy in use. Agents before groups do not say.
+    #[serde(default)]
+    pub policy_group: Option<Group>,
+    /// What this device can install by itself: `linux`, `windows`, or empty.
+    #[serde(default)]
+    pub updates_as: String,
+    /// The release that is installed.
+    #[serde(default)]
+    pub release: String,
+    #[serde(default)]
+    pub failed_update: Option<FailedUpdate>,
+    #[serde(default)]
+    pub stopped: Option<Stopped>,
+}
+
+/// An update that did not work and was undone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FailedUpdate {
+    pub release: String,
+    pub version: String,
+    pub attempts: u32,
+    pub reason: String,
+}
+
+/// The agent was not running while the computer was.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stopped {
+    pub since: DateTime<Utc>,
+    pub until: DateTime<Utc>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

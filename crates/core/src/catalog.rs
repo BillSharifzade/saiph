@@ -124,9 +124,70 @@ pub struct Service {
     /// Approved by the company. Everything else is shadow AI.
     #[serde(default)]
     pub sanctioned: bool,
+    /// Refused on the device, with an explanation.
+    #[serde(default)]
+    pub blocked: bool,
+    /// Its mapping was changed here, so newer built-in ones do not replace it.
+    #[serde(default)]
+    pub edited: bool,
     pub matchers: Vec<Matcher>,
     #[serde(default)]
     pub personal_when: Vec<PersonalRule>,
+}
+
+/// How one service is recognised and read, as an administrator edits it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Mapping {
+    pub matchers: Vec<Matcher>,
+    #[serde(default)]
+    pub personal_when: Vec<PersonalRule>,
+    pub parsers: BTreeMap<String, ParserSpec>,
+}
+
+impl Mapping {
+    pub fn to_toml(&self) -> Result<String> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    /// Points out misspelt names, which would otherwise do nothing silently.
+    pub fn from_toml(text: &str) -> Result<Self> {
+        let given: toml::Table = text.parse()?;
+        let mapping: Self = given.clone().try_into()?;
+        let understood = toml::Table::try_from(&mapping)?;
+        check_understood(
+            &toml::Value::Table(given),
+            &toml::Value::Table(understood),
+            "",
+        )?;
+        Ok(mapping)
+    }
+}
+
+fn check_understood(given: &toml::Value, understood: &toml::Value, at: &str) -> Result<()> {
+    use toml::Value::{Array, Table};
+    match (given, understood) {
+        (Table(given), Table(understood)) => {
+            for (key, value) in given {
+                let at = if at.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{at}.{key}")
+                };
+                match understood.get(key) {
+                    Some(known) => check_understood(value, known, &at)?,
+                    None => bail!("`{at}` is not a setting this version knows"),
+                }
+            }
+            Ok(())
+        }
+        (Array(given), Array(understood)) => given
+            .iter()
+            .zip(understood)
+            .enumerate()
+            .try_for_each(|(i, (a, b))| check_understood(a, b, &format!("{at}[{i}]"))),
+        (a, b) if a == b => Ok(()),
+        (a, _) => bail!("`{at}`: {a} is not a value this version knows"),
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -225,7 +286,6 @@ pub struct ResponseSpec {
     pub deltas: Vec<Delta>,
     /// Text that repeats the whole answer so far in each event. The last one
     /// wins over `deltas`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub snapshots: Vec<String>,
     /// `[DONE]`, or `path=value` conditions that end a stream.
     pub done: Vec<String>,
@@ -261,7 +321,8 @@ impl Catalog {
 
     /// Takes over what a newer catalog knows about its services, and returns
     /// the names of those that changed. Whether a service is approved or
-    /// recorded was decided here, and stays. So do services added here.
+    /// recorded was decided here, and stays. So do services added here, and
+    /// mappings that were changed here.
     pub fn update_from(&mut self, newer: &Self) -> Vec<String> {
         let mut changed = Vec::new();
         for (name, parser) in &newer.parsers {
@@ -278,8 +339,13 @@ impl Catalog {
             let mut service = service.clone();
             let old = own.iter().position(|s| s.id == service.id);
             let old = old.map(|i| own.remove(i));
+            if let Some(old) = old.as_ref().filter(|s| s.edited) {
+                self.services.push(old.clone());
+                continue;
+            }
             if let Some(old) = &old {
                 service.sanctioned = old.sanctioned;
+                service.blocked = old.blocked;
                 if old.status == Status::Disabled {
                     service.status = Status::Disabled;
                 }
@@ -293,6 +359,81 @@ impl Catalog {
         changed.sort();
         changed.dedup();
         changed
+    }
+
+    pub fn mapping(&self, id: &str) -> Option<Mapping> {
+        let service = self.service(id)?;
+        let own = format!("{id}/");
+        let short = |name: &str| name.strip_prefix(&own).unwrap_or(name).to_owned();
+        let mut matchers = service.matchers.clone();
+        for m in &mut matchers {
+            m.parser = short(&m.parser);
+        }
+        Some(Mapping {
+            matchers,
+            personal_when: service.personal_when.clone(),
+            parsers: service
+                .parsers()
+                .filter_map(|name| Some((short(name), self.parsers.get(name)?.clone())))
+                .collect(),
+        })
+    }
+
+    /// Changes how one service is read. It gets parsers of its own, so other
+    /// services that shared them stay as they are.
+    pub fn set_mapping(&mut self, id: &str, mapping: Mapping) -> Result<()> {
+        for (name, parser) in mapping.parsers {
+            self.parsers.insert(format!("{id}/{name}"), parser);
+        }
+        let known = |name: &str| self.parsers.contains_key(name);
+        let mut matchers = mapping.matchers;
+        for m in &mut matchers {
+            let own = format!("{id}/{}", m.parser);
+            if !known(&own) {
+                bail!("`{}` is not among the parsers", m.parser);
+            }
+            m.parser = own;
+        }
+        let service = self.services.iter_mut().find(|s| s.id == id);
+        let service = service.context("that service was removed")?;
+        service.matchers = matchers;
+        service.personal_when = mapping.personal_when;
+        service.edited = true;
+        if service.status == Status::Provisional {
+            service.status = Status::Validated;
+        }
+        self.drop_unused(id);
+        Ok(())
+    }
+
+    /// Back to the mapping in `newer`, which has to know the service.
+    pub fn reset_mapping(&mut self, id: &str, newer: &Self) -> Result<()> {
+        let known = newer
+            .service(id)
+            .context("there is no built-in mapping for this service")?;
+        let service = self.services.iter_mut().find(|s| s.id == id);
+        let service = service.context("that service was removed")?;
+        service.matchers = known.matchers.clone();
+        service.personal_when = known.personal_when.clone();
+        service.edited = false;
+        if service.status != Status::Disabled {
+            service.status = known.status;
+        }
+        for name in known.parsers() {
+            let parser = newer.parsers[name].clone();
+            self.parsers.insert(name.to_owned(), parser);
+        }
+        self.drop_unused(id);
+        Ok(())
+    }
+
+    /// Removes a service's own parsers that nothing names any more.
+    fn drop_unused(&mut self, id: &str) {
+        let own = format!("{id}/");
+        let matchers = self.services.iter().flat_map(|s| &s.matchers);
+        let used: BTreeSet<&str> = matchers.map(|m| m.parser.as_str()).collect();
+        self.parsers
+            .retain(|name, _| !name.starts_with(&own) || used.contains(name.as_str()));
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -404,6 +545,8 @@ impl Catalog {
             vendor: brand.to_owned(),
             status: Status::Provisional,
             sanctioned: false,
+            blocked: false,
+            edited: false,
             matchers: vec![Matcher {
                 hosts,
                 methods: vec!["POST".into(), WEBSOCKET.into()],
@@ -419,6 +562,15 @@ impl Catalog {
 }
 
 impl Service {
+    fn parsers(&self) -> impl Iterator<Item = &str> {
+        self.matchers.iter().map(|m| m.parser.as_str())
+    }
+
+    /// Whether its connections have to be opened at all.
+    fn watched(&self) -> bool {
+        self.status != Status::Disabled || self.blocked
+    }
+
     fn covers_host(&self, host: &str) -> bool {
         self.matchers
             .iter()
@@ -497,7 +649,7 @@ impl CompiledCatalog {
                     .map(|r| Regex::new(&r.pattern))
                     .collect::<Result<_, _>>()?,
             );
-            if service.status == Status::Disabled {
+            if !service.watched() {
                 continue;
             }
             for (mi, m) in service.matchers.iter().enumerate() {
@@ -535,9 +687,25 @@ impl CompiledCatalog {
             .map(String::as_str)
     }
 
+    /// The service behind this host, if it is blocked. A host that an allowed
+    /// service uses as well stays open.
+    pub fn blocked(&self, host: &str) -> Option<&Service> {
+        let mut here = self
+            .catalog
+            .services
+            .iter()
+            .filter(|s| s.watched() && s.covers_host(host));
+        let first = here.next()?;
+        (first.blocked && here.all(|s| s.blocked)).then_some(first)
+    }
+
     pub fn find(&self, host: &str, method: &str, path: &str) -> Option<Matched<'_>> {
         self.matchers.iter().find_map(|c| {
             let m = self.matcher(c);
+            // Blocked, but otherwise not recorded.
+            if self.catalog.services[c.service].status == Status::Disabled {
+                return None;
+            }
             let hit = m.hosts.iter().any(|p| host_matches(p, host))
                 && m.methods.iter().any(|x| x == method)
                 && (c.paths.is_empty() || c.paths.iter().any(|r| r.is_match(path)));
@@ -665,6 +833,78 @@ mod tests {
         assert!(!c.intercepts("example.com"));
         assert!(!c.intercepts("notclaude.ai"));
         assert!(!c.intercepts("maps.googleapis.com"));
+    }
+
+    #[test]
+    fn a_blocked_service_is_watched_even_if_it_is_not_recorded() {
+        let mut c = Catalog::builtin();
+        for s in &mut c.services {
+            if s.id == "deepseek" {
+                (s.blocked, s.status) = (true, Status::Disabled);
+            }
+        }
+        let c = CompiledCatalog::new(c).unwrap();
+        assert!(c.intercepts("chat.deepseek.com"));
+        assert_eq!(c.blocked("chat.deepseek.com").unwrap().name, "DeepSeek");
+        assert!(c.blocked("claude.ai").is_none());
+        assert!(c.blocked("example.com").is_none());
+    }
+
+    #[test]
+    fn every_built_in_mapping_survives_the_editor() {
+        let builtin = Catalog::builtin();
+        for service in &builtin.services {
+            let mapping = builtin.mapping(&service.id).unwrap();
+            let text = mapping.to_toml().unwrap();
+            assert_eq!(
+                Mapping::from_toml(&text).unwrap(),
+                mapping,
+                "{}",
+                service.id
+            );
+            let mut edited = builtin.clone();
+            edited.set_mapping(&service.id, mapping.clone()).unwrap();
+            edited.validate().unwrap();
+            assert_eq!(edited.mapping(&service.id).unwrap(), mapping);
+        }
+    }
+
+    #[test]
+    fn a_changed_mapping_is_its_own_and_stays_until_it_is_taken_back() {
+        let builtin = Catalog::builtin();
+        let mut c = builtin.clone();
+        let mut mapping = c.mapping("chatgpt").unwrap();
+        mapping
+            .parsers
+            .get_mut("openai-chat")
+            .unwrap()
+            .request
+            .prompt = vec!["other".into()];
+        c.set_mapping("chatgpt", mapping).unwrap();
+        c.validate().unwrap();
+        // Shared with GitHub Copilot, which keeps the original.
+        assert_eq!(c.parsers["openai-chat"], builtin.parsers["openai-chat"]);
+        assert_eq!(
+            c.parsers["chatgpt/openai-chat"].request.prompt,
+            ["other".to_owned()]
+        );
+        let edited = c.clone();
+        assert!(c.update_from(&builtin).is_empty());
+        assert_eq!(c, edited);
+        c.reset_mapping("chatgpt", &builtin).unwrap();
+        assert_eq!(c, builtin);
+    }
+
+    #[test]
+    fn misspelt_names_in_a_mapping_are_pointed_out() {
+        let text = Catalog::builtin().mapping("claude").unwrap().to_toml();
+        let text = text.unwrap();
+        let wrong = text.replacen("prompt =", "promt =", 1);
+        let e = Mapping::from_toml(&wrong).unwrap_err().to_string();
+        assert!(e.contains("promt"), "{e}");
+        let wrong = text.replacen("format = \"json\"", "format = \"jason\"", 1);
+        let e = Mapping::from_toml(&wrong).unwrap_err().to_string();
+        assert!(e.contains("jason"), "{e}");
     }
 
     #[test]

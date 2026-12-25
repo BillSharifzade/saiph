@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force "$work\agents\windows-x86_64" | Out-Null
 Set-Location $work
 function Check($what, $ok) { if ($ok) { Write-Host "ok: $what" } else { throw "FAILED: $what" } }
 function Wait-For($what, [scriptblock] $probe) {
-    foreach ($i in 1..60) {
+    foreach ($i in 1..360) {
         try { if (& $probe) { Write-Host "ok: $what"; return } } catch { }
         Start-Sleep -Milliseconds 500
     }
@@ -45,9 +45,14 @@ agent_dir = '$work\agents'
 "@ | Set-Content -Encoding ascii server.toml
 New-Item -ItemType Directory content | Out-Null
 $server = "$repo\target\debug\saiph-server.exe"
-$backend = Start-Process $server '--config server.toml serve' -PassThru -NoNewWindow -RedirectStandardOutput server.log -RedirectStandardError server.err
-try {
+$script:backend = $null
+function Start-Backend($log) {
+    if ($script:backend) { Stop-Process $script:backend; $script:backend.WaitForExit() }
+    $script:backend = Start-Process $server '--config server.toml serve' -PassThru -NoNewWindow -RedirectStandardOutput "$log.log" -RedirectStandardError "$log.err"
     Wait-For 'the backend answers' { (Invoke-WebRequest -UseBasicParsing http://localhost:8080/healthz).StatusCode -eq 200 }
+}
+try {
+    Start-Backend server
 
     # The first administrator, through the link in the log.
     $code = ([regex] 'setup\?code=([0-9a-f]+)').Match((Get-Content -Raw server.log)).Groups[1].Value
@@ -110,17 +115,54 @@ try {
     Native { powershell -NoProfile -ExecutionPolicy Bypass -File .\saiph-agent\install.ps1 } | Out-Null
     Check 'an update keeps the identity' ((Get-Content -Raw "$env:ProgramData\Saiph\state\device.json") -eq $before)
 
+    # A new release, which the agent fetches by itself. Programs do not mind
+    # something at their end.
+    $offered = "$work\agents\windows-x86_64\saiph-agent.exe"
+    $installed = { (Get-Content -Raw "$env:ProgramFiles\Saiph\release.json" | ConvertFrom-Json).id }
+    $settled = { (Get-Service SaiphUpdate).Status -eq 'Stopped' -and (Get-Service SaiphAgent).Status -eq 'Running' }
+    $one = & $installed
+    $file = [IO.File]::Open($offered, 'Append'); $file.WriteByte(10); $file.Close()
+    Start-Backend second
+    Post '/devices/rollout' @{ to = 'everyone' } | Out-Null
+    Restart-Service SaiphAgent
+    Wait-For 'the update was installed' { (& $installed) -ne $one }
+    Wait-For 'the updater is done' $settled
+    Check 'it did not go back' (-not (Test-Path "$env:ProgramFiles\Saiph\failed-update.json"))
+    Check 'the program is the new one' ((Get-FileHash $exe).Hash -eq (Get-FileHash $offered).Hash)
+    Check 'the device kept its identity' ((Get-Content -Raw "$env:ProgramData\Saiph\state\device.json") -eq $before)
+    Check 'it works as before' ((& $ask) -match '^401 .*Saiph')
+    Wait-For 'it was recorded' { (& $sql 'SELECT count(*) FROM interactions') -eq '2' }
+    $two = & $installed
+
+    # A release that cannot work.
+    Copy-Item $offered good.exe
+    Set-Content -Encoding ascii $offered 'This is not a program.'
+    Start-Backend third
+    Post '/devices/rollout' @{ to = 'everyone' } | Out-Null
+    Restart-Service SaiphAgent
+    Wait-For 'the broken update was tried' { Test-Path "$env:ProgramFiles\Saiph\failed-update.json" }
+    Wait-For 'the updater is done' $settled
+    Check 'the version before is back' ((Get-FileHash $exe).Hash -eq (Get-FileHash good.exe).Hash)
+    Check 'and known as such' ((& $installed) -eq $two)
+    Wait-For 'it works as before' { (& $ask) -match '^401 .*Saiph' }
+
+    # The agent may start the updater, and nothing else about it.
+    $rights = (sc.exe sdshow SaiphUpdate) -join ''
+    $sid = (New-Object Security.Principal.NTAccount 'NT SERVICE\SaiphAgent').Translate([Security.Principal.SecurityIdentifier]).Value
+    Check 'the agent may only start the updater' ($rights -match "\(A;;LCRP;;;$sid\)")
+
     Native { powershell -NoProfile -ExecutionPolicy Bypass -File "$env:ProgramFiles\Saiph\uninstall.ps1" } | Write-Host
-    Wait-For 'the services are gone' { -not (Get-Service SaiphAgent, SaiphOwner -ErrorAction SilentlyContinue) }
+    Wait-For 'the services are gone' { -not (Get-Service SaiphAgent, SaiphOwner, SaiphUpdate -ErrorAction SilentlyContinue) }
     Check 'the files are gone' (-not (Test-Path "$env:ProgramFiles\Saiph") -and -not (Test-Path "$env:ProgramData\Saiph"))
     Check 'the certificate is gone' (-not (Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -Match 'Saiph'))
     Check 'the extension is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist').8877)
     Check 'the proxy setting is gone' (-not (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings').AutoConfigURL)
     Write-Host 'Windows works.'
 } catch {
-    Get-Content server.log, server.err -Tail 30 -ErrorAction SilentlyContinue
+    Get-Content *.log, *.err -Tail 30 -ErrorAction SilentlyContinue
+    Get-Content "$env:ProgramFiles\Saiph\failed-update.json" -ErrorAction SilentlyContinue
     throw
 } finally {
-    Stop-Process $backend -ErrorAction SilentlyContinue
+    if ($script:backend) { Stop-Process $script:backend -ErrorAction SilentlyContinue }
     Start-Process "$pg\pg_ctl.exe" -ArgumentList "-D `"$work\pg`" -m immediate stop" -NoNewWindow -Wait
 }

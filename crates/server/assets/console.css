@@ -151,7 +151,7 @@ button.primary { border-color: var(--accent); background: var(--accent); color: 
 button.primary:hover { border-color: var(--accent-hover); background: var(--accent-hover); }
 button.danger { border-color: var(--critical); color: var(--critical); }
 button.link { min-height: 0; padding: 0; border: 0; background: none; color: var(--accent); text-decoration: underline; text-underline-offset: 2px; font-weight: 400; }
-input:not([type=checkbox], [type=hidden]), select, textarea {
+input:not([type=checkbox], [type=radio], [type=hidden]), select, textarea {
   min-height: 32px; width: 100%; padding: 4px 8px;
   border: 1px solid var(--control); border-radius: var(--radius); background: var(--surface);
 }
@@ -160,14 +160,24 @@ input:not([type=checkbox], [type=hidden]), select, textarea {
 .field > span { font-size: 13px; font-weight: 500; color: var(--text-2); }
 .field small { font-size: 12px; color: var(--text-3); }
 .check { display: flex; gap: 8px; align-items: center; min-height: 32px; }
-.check input { width: 16px; height: 16px; accent-color: var(--accent); }
+.check input, .rows [type=checkbox] { flex: none; width: 16px; height: 16px; accent-color: var(--accent); }
 .stack { display: flex; flex-direction: column; align-items: start; gap: 12px; }
 .stack .field { width: 100%; }
+.stack.wide > .field:has(textarea), .stack.wide > details { width: 100%; max-width: 960px; }
+.stack details .stack { margin-top: 12px; }
+.stack details .field:has(textarea) { max-width: none; }
+textarea.code { font: 13px/1.5 ui-monospace, "Cascadia Mono", Menlo, monospace; white-space: pre; overflow-wrap: normal; }
+.read { display: grid; gap: 4px; margin-top: 8px; }
+.read div { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 12px; }
+.read dt { color: var(--text-3); }
+.read dd { white-space: pre-wrap; overflow-wrap: anywhere; }
 .inline { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; }
 .inline .field { flex: 0 1 260px; }
 .inline .field:has([type=number]) { flex-basis: 120px; }
 .actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .actions input[type=email] { width: 220px; }
+td > .actions { flex-wrap: nowrap; }
+.whole { white-space: nowrap; }
 .stack + .actions { margin-top: 12px; }
 .toolbar { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; }
 .toolbar [type=search] { width: 260px; }
@@ -214,6 +224,7 @@ th.num:first-child, td.num:first-child { text-align: left; }
 .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 16px 32px; }
 .facts dt { font-size: 13px; color: var(--text-2); }
 .facts dd { font-size: 28px; line-height: 1.25; font-weight: 600; }
+.facts dd.small { font-size: 20px; line-height: 35px; }
 .facts .context { font-size: 13px; font-weight: 400; line-height: 1.5; color: var(--text-3); }
 .record { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px 32px; }
 .record dt { font-size: 12px; color: var(--text-3); }
@@ -296,7 +307,7 @@ body.bare { display: grid; grid-template-columns: minmax(0, 1fr); place-items: c
   section:has(> .heat) { overflow-x: auto; }
 }
 @media (pointer: coarse) {
-  button:not(.link), input:not([type=checkbox], [type=hidden]), select { min-height: 44px; font-size: 16px; }
+  button:not(.link), input:not([type=checkbox], [type=radio], [type=hidden]), select { min-height: 44px; font-size: 16px; }
   .chips a, .rail section > a { padding-block: 12px; }
 }
 @media (prefers-reduced-motion: reduce) { button:active { transform: none; } }

@@ -7,7 +7,10 @@ use argon2::{
     password_hash::{SaltString, rand_core::OsRng},
 };
 use chrono::{DateTime, Utc};
-use saiph_core::crypto::{random, sha256_hex};
+use saiph_core::{
+    crypto::{random, sha256_hex},
+    policy::Group,
+};
 use serde_json::json;
 use sqlx::{FromRow, PgConnection};
 use std::{
@@ -557,6 +560,7 @@ pub async fn create_enroll_token(
     label: &str,
     devices: i32,
     days: i32,
+    group: Group,
 ) -> Result<String> {
     let label = label.trim();
     ensure!(
@@ -566,14 +570,15 @@ pub async fn create_enroll_token(
     let token = format!("saiph-{}", hex::encode(random::<16>()));
     let mut tx = app.db.begin().await?;
     sqlx::query(
-        "INSERT INTO enroll_tokens (token_hash, label, max_uses, created_by, expires_at)
-         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5))",
+        "INSERT INTO enroll_tokens (token_hash, label, max_uses, created_by, expires_at, stage)
+         VALUES ($1, $2, $3, $4, now() + make_interval(days => $5), $6)",
     )
     .bind(sha256_hex(token.as_bytes()))
     .bind(label)
     .bind(devices)
     .bind(actor)
     .bind(days)
+    .bind(group.as_str())
     .execute(&mut *tx)
     .await?;
     audit::record(
@@ -584,7 +589,7 @@ pub async fn create_enroll_token(
             action: "device.token",
             target: label,
             reason: None,
-            detail: json!({ "devices": devices, "days": days }),
+            detail: json!({ "devices": devices, "days": days, "group": group }),
         },
     )
     .await?;

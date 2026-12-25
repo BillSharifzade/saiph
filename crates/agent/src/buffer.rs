@@ -148,6 +148,7 @@ mod tests {
             truncated: false,
             policy_version: 1,
             agent_version: "test".into(),
+            blocked: false,
             payload: Payload::MetadataOnly {
                 reason: reason.into(),
             },

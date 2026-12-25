@@ -1,8 +1,10 @@
 // Runs inside the pages of AI services, ahead of their own code. Copies the
 // requests that the catalog asks for, and their answers, to the agent. It
-// never delays, changes or blocks anything.
+// changes nothing, except that messages wait for the agent's word first if
+// the policy blocks passwords and keys.
 (() => {
-  const { limit, watch } = SETTINGS;
+  const { limit, watch, ask } = SETTINGS;
+  const PATIENCE = 3000;
   const expression = (text) => {
     try {
       return new RegExp(text);
@@ -99,6 +101,43 @@
     finish();
   };
 
+  const waiting = new Map();
+  document.addEventListener("saiph-answer", (event) => {
+    const { id, ...answer } = JSON.parse(event.detail);
+    waiting.get(id)?.(answer);
+  });
+
+  /** The refusal, if there is one. Without a clear answer in time, there is none. */
+  const refusal = async ({ url, method, headers }, body) => {
+    if (!ask) return null;
+    const late = new Promise((resolve) => setTimeout(resolve, PATIENCE, null));
+    const id = crypto.randomUUID();
+    const answer = async () => {
+      const asked = copyOf(body);
+      await asked.done;
+      if (!asked.whole || !asked.size) return null;
+      const heard = new Promise((resolve) => waiting.set(id, resolve));
+      const question = stringify({
+        url,
+        method,
+        headers: Object.fromEntries(headers),
+        request: base64(asked.parts),
+      });
+      tell(new CustomEvent("saiph-question", { detail: stringify({ id, question }) }));
+      return heard;
+    };
+    try {
+      const said = await Promise.race([answer(), late]);
+      if (said?.allowed !== false) return null;
+      tell(new CustomEvent("saiph-refused", { detail: id }));
+      return said;
+    } catch {
+      return null;
+    } finally {
+      waiting.delete(id);
+    }
+  };
+
   const realFetch = window.fetch;
   window.fetch = function fetch(input, init) {
     let copy;
@@ -112,8 +151,9 @@
     } catch {
       // Whatever is wrong with these arguments, the page will hear it below.
     }
-    const answer = realFetch.apply(this, arguments);
-    if (copy) {
+    if (!copy) return realFetch.apply(this, arguments);
+    const go = () => {
+      const answer = realFetch.apply(this, arguments);
       // Asked for first, so that the copy is made before the page reads.
       const seen = answer.then((r) => ({
         status: r.status,
@@ -121,32 +161,49 @@
         body: r.clone().body,
       }));
       follow(copy, seen);
-    }
-    return answer;
+      return answer;
+    };
+    if (!ask) return go();
+    return refusal(copy, copy.clone().body).then((no) => {
+      if (!no) return go();
+      const headers = { "content-type": "application/json" };
+      return new Response(no.body, { status: no.status, headers });
+    });
   };
 
   const xhr = XMLHttpRequest.prototype;
-  const real = { open: xhr.open, setRequestHeader: xhr.setRequestHeader, send: xhr.send };
+  const { open: realOpen, setRequestHeader: realHeader, send: realSendXhr, abort: realAbort } = xhr;
   const notes = new WeakMap();
-  xhr.open = function open(method, url) {
+  xhr.open = function open(method, url, later = true) {
     try {
       const at = address(url);
       method = String(method).toUpperCase();
-      if (wanted(method, at)) notes.set(this, { url: at, method, headers: [] });
+      if (wanted(method, at)) notes.set(this, { url: at, method, headers: [], later });
       else notes.delete(this);
     } catch {}
-    return real.open.apply(this, arguments);
+    return realOpen.apply(this, arguments);
   };
   xhr.setRequestHeader = function setRequestHeader(name, value) {
     notes.get(this)?.headers.push([name, value]);
-    return real.setRequestHeader.apply(this, arguments);
+    return realHeader.apply(this, arguments);
+  };
+  xhr.abort = function abort() {
+    notes.delete(this);
+    return realAbort.apply(this, arguments);
   };
   xhr.send = function send(body) {
     const note = notes.get(this);
-    if (note) {
+    const go = () => realSendXhr.apply(this, arguments);
+    if (!note) return go();
+    let copy;
+    try {
+      const { url, method, headers } = note;
+      copy = new Request(url, { method, headers, body });
+    } catch {
+      return go();
+    }
+    const followed = () => {
       try {
-        const { url, method, headers } = note;
-        const copy = new Request(url, { method, headers, body });
         const answer = new Promise((resolve) => {
           this.addEventListener("loadend", () => {
             const text = { "": () => this.responseText, text: () => this.responseText };
@@ -157,8 +214,15 @@
         });
         follow(copy, answer);
       } catch {}
-    }
-    return real.send.apply(this, arguments);
+      return go();
+    };
+    // One that holds up the page cannot wait for an answer.
+    if (!ask || !note.later) return followed();
+    refusal(copy, copy.clone().body).then((no) => {
+      if (notes.get(this) !== note) return; // Given up or used again.
+      if (!no) return followed();
+      for (const type of ["error", "loadend"]) this.dispatchEvent(new ProgressEvent(type));
+    });
   };
 
   /** Messages wait a moment, so that an answer in many pieces is one report. */
@@ -180,7 +244,7 @@
       messages.push({ sent, text });
       timer ??= setTimeout(flush, 2000, false);
     };
-    sockets.set(socket, note);
+    sockets.set(socket, { note, url, last: Promise.resolve() });
     socket.addEventListener("message", (e) => note(false, e.data));
     socket.addEventListener("close", () => flush(true));
     addEventListener("pagehide", () => flush(false));
@@ -188,8 +252,20 @@
   const RealSocket = window.WebSocket;
   const realSend = RealSocket.prototype.send;
   RealSocket.prototype.send = function send(data) {
-    sockets.get(this)?.(true, data);
-    return realSend.apply(this, arguments);
+    const known = sockets.get(this);
+    const go = () => {
+      known?.note(true, data);
+      return realSend.apply(this, arguments);
+    };
+    if (!known || !ask || typeof data !== "string" || this.readyState !== RealSocket.OPEN)
+      return go();
+    // One after another, or messages would overtake each other.
+    known.last = known.last.then(async () => {
+      const body = new Response(data).body;
+      const no = await refusal({ url: known.url, method: "WEBSOCKET", headers: [] }, body);
+      if (no) this.close();
+      else if (this.readyState === RealSocket.OPEN) go();
+    });
   };
   window.WebSocket = new Proxy(RealSocket, {
     construct(target, args, newTarget) {
