@@ -52,9 +52,38 @@ TLS library are passed through together.
 placeholders such as `〈SECRET:aws_key〉` before anything is written or sent. The
 original value is not kept. Embedded files become a size and a hash.
 
+**Blocking.** The policy can name services that nobody may use, and can stop
+messages that contain a password or key. A blocked service gets an answer from
+the agent instead: a page that says why and names what is allowed, or an error in
+the form that programs expect. Its hosts are intercepted even if a client pins
+certificates, since passing it through would be a way in.
+
+To look for passwords, the agent holds a request back until all of it has
+arrived, for at most ten seconds. Only the new message counts: services repeat
+the whole thread every time, and one old password must not stop everything after
+it. What cannot be read in time is let through. In a WebSocket a message cannot
+be answered with an error, so the connection ends. On sites that turn the agent
+away, the extension asks the agent before the page sends. What was stopped is
+recorded as such, with the password removed, and does not count as use.
+
+Blocking is a guard against mistakes. Someone who wants to get a password out can
+write it in another way.
+
 **Failure.** Traffic matters more than records. If capture, parsing or the
 backend fails, requests continue. If the agent dies, the PAC file falls back to
-a direct connection and systemd removes the redirect.
+a direct connection and systemd removes the redirect. Every minute the agent
+notes that it is alive. If it finds a gap at its next start during which the
+computer ran, it reports that, and the console shows which devices were not
+covered and when.
+
+**Updates.** The backend signs each release with the policy key and offers it to
+the groups it was let through to. The agent only fetches it, because it has no
+right to change programs. A second program does that: it runs as root or SYSTEM
+only when there is something to install, trusts nothing in the agent's folder,
+checks the signature against a key that the agent cannot change, refuses older
+versions, installs, and waits 90 seconds for the new agent to reach the backend.
+If it does not, the version before is installed again and the console shows the
+reason. After three attempts the device waits for another release.
 
 ## In the backend
 
@@ -67,11 +96,24 @@ price that parser fixes reach devices later.
 **Parsing.** Services are described by data, not code: hosts, paths and field
 selectors in `crates/core/config/catalog.toml`. A service added by its link
 alone starts with a heuristic that looks for common shapes. The console shows
-how much traffic each parser still understands.
+how much traffic each parser still understands. A mapping can be corrected there,
+tried on a copied request, and published. It then belongs to the company: a later
+version of the built-in list leaves it alone until someone takes that back.
+
+**Groups.** A device is in the pilot group, the early group or neither. The
+policy says how far recording and blocking reach, and each group gets its own
+signed copy, so a device cannot learn or choose what applies to another. An
+interception certificate covers only the hosts in that copy.
 
 **Labels.** Topics and kinds of task come from word lists, or from a language
 model if one is configured. A model can raise the sensitivity that the word
-lists found, never lower it. Its answers are cached by content.
+lists found, never lower it. Its answers are cached by content. It can be given
+a share of the texts, chosen by their content and not by who wrote them.
+
+**How good redaction is.** Nobody can say without looking. The console shows
+random texts without a name, someone marks what was left in, and the page shows
+the share where nothing was missed. Reading them needs a reason and is logged
+like any other view.
 
 **Own words.** Names the company adds under *Detection rules* are looked for
 after redaction and raise alerts like any other finding. The text itself stays
@@ -133,6 +175,10 @@ accounts, and nobody can change their own.
 | Everything in Rust | The browser extension is JavaScript | Browsers run nothing else in a page |
 | `os_user` on every event | Kept only in the account table | On the event it would defeat the pseudonym |
 | One event per direction | One per prompt and answer | They are always read together |
+| Capture with eBPF, WFP and the clipboard | A firewall redirect on Linux, the proxy script on Windows, the extension | They reach the same services without a kernel driver. A clipboard is full of things that never went to an AI service |
+| Values that can be restored for security staff | Removed for good | A store of every password that was ever pasted is the best target in the company |
+| Keys in a KMS or HSM, Helm charts | Files, Docker Compose, systemd | One server is one thing to run. `keys.rs` is the one place that reads keys |
+| macOS | Linux and Windows | It needs a signed system extension from an Apple developer account |
 | Classification by a language model | Optional | Sending prompts to a model is a decision about data processing that should be yours |
 | Administrators without access to usage | The role *Operator* | An administrator who sees everything was asked for. The separation is still available |
 

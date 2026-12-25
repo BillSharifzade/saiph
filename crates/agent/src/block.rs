@@ -266,9 +266,10 @@ pub fn refuse_service(active: &Active, name: &str, asked: &HeaderMap) -> Respons
         "{name} is not allowed on this computer, under {}.",
         policy_name(active)
     );
-    let instead = match approved.is_empty() {
-        true => String::new(),
-        false => format!("You can use {}.", approved.join(", ")),
+    let instead = match approved.split_last() {
+        None => String::new(),
+        Some((one, [])) => format!("You can use {one}."),
+        Some((last, others)) => format!("You can use {} or {last}.", others.join(", ")),
     };
     let page = asked
         .get(header::ACCEPT)

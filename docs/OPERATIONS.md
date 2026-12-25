@@ -42,9 +42,9 @@ certificate of your own.
 Settings are in `packaging/docker/server.toml`, passwords in `.env`. After a
 change: `docker compose up -d --force-recreate server`.
 
-To update: `git pull && scripts/up.sh`. Then run the installers on the devices
-again, and last accept the new list if *AI services* offers one: older agents
-only guess at formats they do not know.
+To update: `git pull && scripts/up.sh`. Then let the new agent through under
+*Devices* (see [Updating](#updating)), and last accept the new list if *AI
+services* offers one: older agents only guess at formats they do not know.
 
 Back up the keys now, offline (see [Keys](#keys)):
 
@@ -90,7 +90,7 @@ data, never people or text.
 Topics come from word lists unless `[classifier]` names a model with an
 OpenAI-compatible address. It receives redacted prompts. Prefer one that runs
 inside the company, such as vLLM or Ollama. If it fails, the word lists take
-over.
+over. `share = 20` sends it only a fifth of the texts.
 
 ## Devices
 
@@ -98,6 +98,37 @@ over.
 works for as many devices and days as you choose. For Intune, SCCM, Ansible or
 an image, download the same package as a file and run its installer as root or
 Administrator. Running it again updates the agent and keeps its identity.
+
+### Groups
+
+Every device is in the group *Pilot*, *Early* or *Everyone else*. You choose it
+when you create the command, and move devices later on the same page. The groups
+decide who gets a change first:
+
+| Change | Where |
+|---|---|
+| Recording | *Collection policy*, "Which devices record" |
+| Blocking | *Collection policy*, "Which devices block" |
+| A new agent | *Devices*, "Update the pilot group" |
+
+### Updating
+
+After the server is updated, *Devices* shows the new agent and three steps: the
+pilot group, the early group, everyone. Devices of a group that you let through
+fetch the update at their next contact, install it and report back. One that does
+not reach the server within 90 seconds of updating installs the old version again,
+and the page says why. *Hold the update back* stops devices that have not started.
+Devices that have the update keep it.
+
+This means that **the server can install programs on every device**. Whoever
+controls it, or `policy.key`, controls the devices. If you would rather use Intune,
+Ansible or your own packages, delete `release-key` from `/usr/share/saiph` or
+`C:\Program Files\Saiph` after each run of the installer. The device then takes no
+updates from the server, and the page counts it among those that cannot update
+themselves.
+
+Agents from before version 1.0 cannot update themselves. Run the installer once
+more on those devices.
 
 **Browsers.** Some sites, claude.ai among them, turn away anything between them
 and the browser. The agent then lets the connection through unread, and a small
@@ -140,13 +171,49 @@ software may stop it.
    the part of the email before `@`; match the rest by hand.
 4. *Detection rules*: add names of projects, customers and products that should
    raise an alert.
-5. Turn recording on for a pilot group: enroll only their devices.
+5. Enroll all devices, a few of them in the group *Pilot*. Turn recording on
+   for the pilot group.
 6. Try each service once in a browser on a pilot device, signed in as an
    employee would be.
 7. **Check each service against real use** (*AI services*, "Read correctly")
    before relying on any number. Most mappings were written from known formats,
    not recorded traffic, and services change without notice. Those marked
    *Provisional* are a best guess.
+8. *Redaction check*: read a hundred texts and mark what was left in. This tells
+   you what your notice may promise. Repeat it every few months.
+9. Extend recording to the early group, then to all devices.
+10. Turn on blocking the same way, if you want it. Tell employees first.
+
+## Blocking
+
+*AI services → Block* keeps people from a service. They see a page that says so,
+refers to your notice and names the services you approved. *Collection policy →
+Stop messages and files that contain a password or key* stops the message, and
+the person can remove the password and send it again.
+
+- Both work only while recording is on, and only where the agent or the extension
+  sees the traffic. For a service that must be unreachable, use your firewall as
+  well.
+- Blocking a service does not undo what was recorded.
+- *Data exposure* counts what was stopped. It raises no alert, because nothing
+  left the company.
+- A message is let through if it cannot be read, for example because it takes
+  longer than ten seconds to arrive. AI use never waits for a broken agent.
+
+## When a service is no longer read
+
+*AI services* shows "Read correctly" for each one. If it falls:
+
+1. Update Saiph if there is a new version, and accept the new list.
+2. Otherwise open the service. *Mapping* says which addresses are conversations
+   and where the text is in them.
+3. In a browser, open the developer tools, send a message, and copy the request
+   and the answer from the network tab into *Try it on a sample first*.
+4. Correct the mapping until the right question and answer appear, say what you
+   changed, and publish. Devices follow within the heartbeat interval.
+
+A corrected mapping is yours: updates of the list leave it alone. *Go back to the
+built-in mapping* undoes that.
 
 ## Keys
 
@@ -156,7 +223,7 @@ The key directory holds everything that cannot be recreated.
 |---|---|---|
 | `interception-root.key` | Devices cannot renew; reissue and redistribute the root | Attackers can impersonate any site to every device. Remove the root from all trust stores at once |
 | `gateway-ca.key` | No new devices or renewals | Attackers can pose as the gateway and receive redacted events |
-| `policy.key` | Policy can never change; re-enroll every device | Attackers can change what is recorded |
+| `policy.key` | Policy can never change and agents can no longer be updated from the console; re-enroll every device | Attackers who also stand in for the gateway can change what is recorded and install programs on devices |
 | `content.key`, `queue.key` | Stored text is unreadable | Stored text is readable |
 | `pseudonym.key` | People already known keep theirs; a new key serves new people | Pseudonyms can be computed from person ids |
 | `audit.key` | The log can no longer be verified | The log can be forged |
@@ -173,9 +240,11 @@ each start.
 | Sign | Meaning |
 |---|---|
 | A device is *Silent* | Off, or its agent was stopped or removed. Capture has a gap |
+| *Was stopped* | The computer ran without its agent for a while and nothing was recorded. An administrator of that computer can do this |
+| *Update failed* | The device went back to the version before. The line below says why |
 | *Lost* is not zero | Its offline buffer filled up |
 | *Passed through* lists a host | An app there pins certificates, or the site refuses the agent. Only the browser extension records it |
-| "Read correctly" falls | The service changed its format. Update Saiph, then the list under *AI services* |
+| "Read correctly" falls | The service changed its format. See [When a service is no longer read](#when-a-service-is-no-longer-read) |
 | *AI services* offers an update | A new version of Saiph knows more services or formats. Nothing changes until you accept |
 | "The log was tampered with" on the audit page | Preserve the database and compare it with the service logs |
 
@@ -200,6 +269,9 @@ With Docker: `docker compose exec db pg_dump -U saiph saiph` and the volume
 - **A site asks whether you are a robot, again and again.** The agent steps
   aside when Cloudflare asks. If another kind of check appears only with the
   agent, stop recording that service and report it.
+- **A message is stopped that should not be.** Something in it looks like a
+  password. *Detection rules* lists what counts. Turning the check off in the
+  policy reaches devices at their next contact.
 - **Stop recording everywhere.** Turn it off in the policy. Devices follow at
   their next contact, within the heartbeat interval.
 - **Stop one device.** *Revoke* it. It stops recording at its next contact and

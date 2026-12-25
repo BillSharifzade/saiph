@@ -265,7 +265,7 @@ async fn main() -> Result<()> {
         .execute(db)
         .await?;
     // The device that the prompts came from gets an invented name as well.
-    sqlx::query("UPDATE devices SET hostname = 'ENG-WS-0011', os = 'Ubuntu 24.04' WHERE id = $1")
+    sqlx::query("UPDATE devices SET hostname = 'ENG-WS-0011', os = 'Ubuntu 24.04', stage = 'pilot' WHERE id = $1")
         .bind(&w.device_id)
         .execute(db)
         .await?;
@@ -427,7 +427,7 @@ async fn thread(w: &World, client: &reqwest::Client) -> Result<()> {
         ),
         (
             "It fails with: connection to postgres://orion:Zx81-qwerty@10.20.0.14/orders refused",
-            "That address refuses connections, so check that the port is open from your machine. You also pasted a password: change it, since it is now outside your company.",
+            "That address refuses connections, so check that the port is open from your machine. You also pasted a password. Change it, since it is now outside your company.",
         ),
     ];
     let part = reqwest::multipart::Part::bytes(

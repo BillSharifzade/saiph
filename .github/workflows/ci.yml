@@ -45,3 +45,14 @@ jobs:
       - run: ./scripts/test-windows.ps1
         shell: powershell
         timeout-minutes: 10
+
+  # Starts the backend the way the README says, then installs the agent that it
+  # hands out on other distributions.
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: scripts/up.sh
+      - run: curl -fsS localhost:8080/healthz && docker compose down -v
+      - run: scripts/test-distros.sh

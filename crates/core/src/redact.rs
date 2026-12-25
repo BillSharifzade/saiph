@@ -31,6 +31,9 @@ fn always(_: &str, _: &str) -> bool {
     true
 }
 
+/// `password = value`, in code, settings and sentences.
+const ASSIGNED: &str = r#"(?i)[\w.-]*(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|пароль|парол|рамз)[\w.-]*\\?["']?\s*(?:=>|:=|==|=|:)\s*\\?["']?([^\s"'\\,;〈〉]{6,})"#;
+
 /// Order matters: specific rules run before the catch-all ones.
 /// A capture group narrows what is replaced; otherwise the whole match is.
 const DETECTORS: &[Detector] = &[
@@ -116,7 +119,13 @@ const DETECTORS: &[Detector] = &[
     Detector {
         rule: "SECRET:credential",
         severity: Severity::High,
-        pattern: r#"(?i)[\w.-]*(?:passw(?:or)?d|passphrase|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|credential|пароль|парол|рамз)[\w.-]*\\?["']?\s*(?:=>|:=|==|=|:)\s*\\?["']?([^\s"'\\,;〈〉]{6,})"#,
+        pattern: ASSIGNED,
+        accept: |w, v| is_literal_credential(w, v) && !is_prose(w, v),
+    },
+    Detector {
+        rule: "SECRET:maybe_password",
+        severity: Severity::Low,
+        pattern: ASSIGNED,
         accept: is_literal_credential,
     },
     Detector {
@@ -186,6 +195,18 @@ fn is_literal_credential(whole: &str, value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || b == b'_');
     !counts_tokens && !CODE.is_match(value)
+}
+
+/// "I forgot my password: please help" names a password without giving one. An
+/// ordinary word there is removed all the same, in case it is one, but that is
+/// too little to stop a message for.
+fn is_prose(whole: &str, value: &str) -> bool {
+    let before = &whole[..whole.len() - value.len()];
+    let word = value.trim_end_matches(['.', '?', '!', ')']);
+    before.trim_end().ends_with(':')
+        && before.ends_with(char::is_whitespace)
+        && word.chars().all(char::is_alphabetic)
+        && word.chars().skip(1).all(char::is_lowercase)
 }
 
 fn entropy(s: &str) -> f64 {
@@ -436,7 +457,7 @@ pub fn findings<'a>(texts: impl IntoIterator<Item = &'a str>) -> Vec<Finding> {
 }
 
 /// Whether a finding is reason enough to stop a message. Random-looking
-/// strings are not: they are often harmless.
+/// strings and words that may be passwords are not: they are often harmless.
 pub fn is_secret(finding: &Finding) -> bool {
     finding.rule.starts_with("SECRET:") && finding.severity >= Severity::High
 }
@@ -455,6 +476,7 @@ pub fn name(rule: &str) -> String {
         "high_entropy" => "Random string".into(),
         "bearer" => "Access token".into(),
         "credential" => "Password".into(),
+        "maybe_password" => "Possible password".into(),
         other => {
             let mut chars = other.chars();
             let first = chars.next().into_iter().flat_map(char::to_uppercase);
@@ -539,6 +561,7 @@ mod tests {
             (r#""client_secret": "abcdef123""#.into(), "credential"),
             ("пароль: Qwerty12".into(), "credential"),
             ("the password is hunter2!".into(), "credential"),
+            ("password: change it".into(), "maybe_password"),
             (
                 "Authorization: Bearer abcdef0123456789abcdef".into(),
                 "bearer",
@@ -594,6 +617,30 @@ mod tests {
             "https://example.com:8443/path",
         ] {
             assert_eq!(text(input), input);
+        }
+    }
+
+    #[test]
+    fn only_a_real_password_stops_a_message() {
+        let stops = |input: &str| findings([text(input).as_str()]).iter().any(is_secret);
+        for input in [
+            "You pasted a password: change it, since it is known now.",
+            "I forgot my password: please help",
+            "Забыл пароль: помогите восстановить",
+            "What does this token: Invalid mean?",
+            "commit 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+        ] {
+            assert!(!stops(input), "{input} -> {}", text(input));
+        }
+        for input in [
+            "password: Winter2026",
+            "password: hunterTwo",
+            "password=correcthorse",
+            "password: \"correcthorse\"",
+            "пароль: Qwerty12",
+            "DB_PASSWORD=correcthorse",
+        ] {
+            assert!(stops(input), "{input} -> {}", text(input));
         }
     }
 

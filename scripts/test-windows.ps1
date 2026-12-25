@@ -91,18 +91,21 @@ try {
 
     # Windows programs find the agent by themselves, through the proxy script,
     # and accept its certificate, because it is in the system's store.
+    # Each question differs: the same one again, after an error, counts as a
+    # repeated attempt.
     $ask = {
+        param($question)
         $request = [Net.HttpWebRequest]::Create('https://api.anthropic.com/v1/messages')
         $request.Method = 'POST'; $request.ContentType = 'application/json'; $request.UserAgent = 'Mozilla/5.0 (Windows NT 10.0) Chrome/140.0'
         $request.Proxy = New-Object Net.WebProxy 'http://127.0.0.1:8877'
-        $body = [Text.Encoding]::UTF8.GetBytes('{"model":"claude-haiku-5-5","max_tokens":5,"messages":[{"role":"user","content":"installation test"}]}')
+        $body = [Text.Encoding]::UTF8.GetBytes('{"model":"claude-haiku-5-5","max_tokens":5,"messages":[{"role":"user","content":"' + $question + '"}]}')
         $request.GetRequestStream().Write($body, 0, $body.Length)
         try { $response = $request.GetResponse() } catch [Net.WebException] { $response = $_.Exception.Response }
         if (-not $response) { throw 'no answer' }
         "$([int] $response.StatusCode) $($request.ServicePoint.Certificate.Issuer)"
     }
     # Without a key the service answers 401. Asking it is what counts here.
-    $answer = & $ask
+    $answer = & $ask 'installation test'
     Write-Host $answer
     Check 'the request reached the service through the agent' ($answer -match '^401 .*Saiph')
     $sql = { param($q) Native { & "$pg\psql.exe" -h 127.0.0.1 -p 54329 -U saiph -d postgres -Atc $q } }
@@ -130,7 +133,7 @@ try {
     Check 'it did not go back' (-not (Test-Path "$env:ProgramFiles\Saiph\failed-update.json"))
     Check 'the program is the new one' ((Get-FileHash $exe).Hash -eq (Get-FileHash $offered).Hash)
     Check 'the device kept its identity' ((Get-Content -Raw "$env:ProgramData\Saiph\state\device.json") -eq $before)
-    Check 'it works as before' ((& $ask) -match '^401 .*Saiph')
+    Check 'it works as before' ((& $ask 'after the update') -match '^401 .*Saiph')
     Wait-For 'it was recorded' { (& $sql 'SELECT count(*) FROM interactions') -eq '2' }
     $two = & $installed
 
@@ -144,7 +147,7 @@ try {
     Wait-For 'the updater is done' $settled
     Check 'the version before is back' ((Get-FileHash $exe).Hash -eq (Get-FileHash good.exe).Hash)
     Check 'and known as such' ((& $installed) -eq $two)
-    Wait-For 'it works as before' { (& $ask) -match '^401 .*Saiph' }
+    Wait-For 'it works as before' { (& $ask 'after going back') -match '^401 .*Saiph' }
 
     # The agent may start the updater, and nothing else about it.
     $rights = (sc.exe sdshow SaiphUpdate) -join ''
